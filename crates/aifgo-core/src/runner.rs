@@ -1,0 +1,815 @@
+//! 刷關流程。
+//!
+//! 安全原則：
+//! - 只在認得的畫面點擊；認不出畫面就等待，逾時停止。
+//! - 體力不足與敗北對話框都有聖晶石選項，偵測到就停止，不點擊。
+//! - 每次出擊前檢查次數上限；前景不是 FGO 就停止。
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use image::RgbImage;
+use serde::{Deserialize, Serialize};
+
+use crate::ai::Ai;
+use crate::cards::{self, CardType};
+use crate::device::{Device, DeviceError};
+use crate::geom::{Point, Region};
+use crate::lesson::{advise, Advice, Watch, When};
+use crate::locations as loc;
+use crate::profile::{support_rows, Profile};
+use crate::screens::{detect, is_screen, Screen, MIN_SCORE};
+use crate::script::{Action, Script, Turn};
+use crate::stage::StageTracker;
+use crate::templates::{Server, Templates, Tpl};
+use crate::vision::{match_best, Frame};
+
+const FOREGROUND_CHECK_EVERY: Duration = Duration::from_secs(5);
+const MANUAL_SUPPORT_TIMEOUT: Duration = Duration::from_secs(600);
+/// 同一個（非戰鬥）畫面連續處理這麼多次仍沒變化，就視為卡住。
+const MAX_REPEATED_SCREEN: u32 = 25;
+/// 找助戰時每次更新列表前最多捲動幾次，以及最多更新幾次。
+const SUPPORT_SCROLLS: u32 = 12;
+const SUPPORT_REFRESHES: u32 = 10;
+const REFRESH_COOLDOWN: Duration = Duration::from_secs(11);
+const QUEST_SCROLLS: u32 = 30;
+
+pub trait Clock: Send {
+    fn now(&self) -> Duration;
+    fn sleep(&self, d: Duration);
+}
+
+#[derive(Clone, Copy)]
+pub struct SystemClock(Instant);
+
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self(Instant::now())
+    }
+}
+
+impl Clock for SystemClock {
+    fn now(&self) -> Duration {
+        self.0.elapsed()
+    }
+    fn sleep(&self, d: Duration) {
+        std::thread::sleep(d);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportMode {
+    /// 選清單上的第一位。
+    First,
+    /// 停下來等使用者自己選。
+    Manual,
+    /// 選和示範相同的從者與禮裝。
+    Demo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunConfig {
+    pub server: Server,
+    pub max_runs: u32,
+    pub script: String,
+    pub color_order: String,
+    pub support: SupportMode,
+    pub skip_story: bool,
+    /// 試跑：到隊伍確認畫面就停，不出發也不消耗體力。
+    pub dry_run: bool,
+    pub unknown_timeout_secs: u64,
+}
+
+impl Default for RunConfig {
+    fn default() -> Self {
+        Self {
+            server: Server::Jp,
+            max_runs: 1,
+            script: String::new(),
+            color_order: "BAQ".into(),
+            support: SupportMode::Manual,
+            skip_story: false,
+            dry_run: false,
+            unknown_timeout_secs: 180,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
+pub enum StopReason {
+    Cancelled,
+    RunLimit,
+    DryRun,
+    ApEmpty,
+    Defeated,
+    InventoryFull,
+    QuestClosed,
+    Story,
+    QuestNotFound,
+    SupportNotFound,
+    WrongParty,
+    /// 示範錄製失敗。
+    Demo(String),
+    /// AI 依注意事項決定停下。
+    Watch(String),
+    Ai(String),
+    WrongApp(String),
+    /// 太久認不出畫面，或畫面一直沒有變化。
+    Stuck(String),
+    /// 畫面與預期不符。
+    OutOfSync(String),
+    Config(String),
+    Device(String),
+}
+
+impl StopReason {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Cancelled => "已手動停止".into(),
+            Self::RunLimit => "已達設定的場數".into(),
+            Self::DryRun => "試跑完成，停在出發前，沒有消耗體力".into(),
+            Self::ApEmpty => "體力不足，已停止（沒有使用蘋果或聖晶石）".into(),
+            Self::Defeated => "戰鬥敗北，已停止（沒有使用令咒或聖晶石）".into(),
+            Self::InventoryFull => "持有數已滿，請先整理".into(),
+            Self::QuestClosed => "這個關卡已無法再出擊".into(),
+            Self::Story => "出現劇情，已停止。可在設定中允許跳過劇情".into(),
+            Self::QuestNotFound => "關卡列表裡找不到示範的關卡，請切換到有該關卡的列表".into(),
+            Self::SupportNotFound => "找不到示範時的助戰（從者與禮裝相同），已停止".into(),
+            Self::WrongParty => "目前的隊伍和示範時不同，請切換到示範的隊伍再開始".into(),
+            Self::Demo(d) => d.clone(),
+            Self::Watch(d) => format!("依注意事項停止：{d}"),
+            Self::Ai(d) => format!("AI 無法確認注意事項，已停在戰鬥中：{d}"),
+            Self::WrongApp(p) => format!("前景不是所選伺服器的 FGO（目前是 {p}）"),
+            Self::Stuck(d) => format!("畫面卡住：{d}"),
+            Self::OutOfSync(d) => format!("畫面與預期不符：{d}"),
+            Self::Config(d) => format!("設定有誤：{d}"),
+            Self::Device(d) => d.clone(),
+        }
+    }
+}
+
+impl From<DeviceError> for StopReason {
+    fn from(e: DeviceError) -> Self {
+        Self::Device(e.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Stats {
+    pub runs: u32,
+    pub max_runs: u32,
+    /// 從 1 起算；0 代表不在戰鬥中。
+    pub wave: usize,
+    pub turn: usize,
+}
+
+pub enum Event {
+    Log(String),
+    Screen(Option<Screen>),
+    Stats(Stats),
+    Frame(Arc<RgbImage>),
+}
+
+type Res<T> = Result<T, StopReason>;
+
+fn ms(v: u64) -> Duration {
+    Duration::from_millis(v)
+}
+
+pub struct Runner<'a> {
+    dev: Box<dyn Device + 'a>,
+    clock: Box<dyn Clock + 'a>,
+    on_event: Box<dyn FnMut(Event) + Send + 'a>,
+    cancel: Arc<AtomicBool>,
+    cfg: RunConfig,
+    tpl: Templates,
+    script: Script,
+    colors: [CardType; 3],
+    runs: u32,
+    stage: StageTracker,
+    profile: Option<Profile>,
+    ai: Option<Box<dyn Ai + 'a>>,
+    last_refresh: Option<Duration>,
+    last_fg_check: Option<Duration>,
+}
+
+impl<'a> Runner<'a> {
+    pub fn new(
+        dev: Box<dyn Device + 'a>,
+        clock: Box<dyn Clock + 'a>,
+        cfg: RunConfig,
+        profile: Option<Profile>,
+        cancel: Arc<AtomicBool>,
+        on_event: Box<dyn FnMut(Event) + Send + 'a>,
+    ) -> Res<Self> {
+        if cfg.max_runs == 0 {
+            return Err(StopReason::Config("場數至少為 1".into()));
+        }
+        if let Some(p) = &profile {
+            if p.server != cfg.server {
+                return Err(StopReason::Config("示範是在另一個伺服器錄的".into()));
+            }
+        }
+        if cfg.support == SupportMode::Demo && profile.as_ref().is_none_or(|p| p.support.is_none()) {
+            return Err(StopReason::Config("這份設定沒有錄到助戰，請改選其他助戰方式".into()));
+        }
+        let script = Script::parse(&cfg.script).map_err(|e| StopReason::Config(e.to_string()))?;
+        let colors = cards::parse_colors(&cfg.color_order).map_err(StopReason::Config)?;
+        Ok(Self {
+            dev,
+            clock,
+            on_event,
+            cancel,
+            tpl: Templates::load(cfg.server),
+            script,
+            colors,
+            cfg,
+            runs: 0,
+            stage: StageTracker::default(),
+            profile,
+            ai: None,
+            last_refresh: None,
+            last_fg_check: None,
+        })
+    }
+
+    /// 示範有注意事項時必須提供。
+    pub fn with_ai(mut self, ai: Option<Box<dyn Ai + 'a>>) -> Self {
+        self.ai = ai;
+        self
+    }
+
+    /// 執行到停止為止，回傳停止原因與完成場數。
+    pub fn run(&mut self) -> (StopReason, u32) {
+        let reason = match self.main_loop() {
+            Err(r) => r,
+            Ok(never) => match never {},
+        };
+        self.log(reason.message());
+        (reason, self.runs)
+    }
+
+    fn main_loop(&mut self) -> Res<std::convert::Infallible> {
+        if self.profile.as_ref().is_some_and(|p| p.needs_review()) {
+            return Err(StopReason::Config("這份示範的口說內容還沒整理並確認".into()));
+        }
+        if self.ai.is_none() && self.profile.as_ref().is_some_and(|p| !p.watch.is_empty()) {
+            return Err(StopReason::Config("這份示範有注意事項，需要先設定 AI".into()));
+        }
+        self.dev.check_control()?;
+        let unknown_timeout = Duration::from_secs(self.cfg.unknown_timeout_secs);
+        let mut last_known = self.clock.now();
+        let mut shown = None;
+        let mut repeated = 0;
+        loop {
+            self.check_foreground()?;
+            let frame = self.frame()?;
+            let found = detect(&frame, &self.tpl);
+            let screen = found.map(|f| f.0);
+            if screen != shown {
+                (self.on_event)(Event::Screen(screen));
+                shown = screen;
+                repeated = 0;
+            } else {
+                repeated += 1;
+            }
+            match found {
+                None => {
+                    if self.clock.now() - last_known > unknown_timeout {
+                        return Err(StopReason::Stuck(format!(
+                            "超過 {} 秒認不出畫面",
+                            unknown_timeout.as_secs()
+                        )));
+                    }
+                }
+                Some((screen, m)) => {
+                    if repeated > MAX_REPEATED_SCREEN && screen != Screen::Battle {
+                        return Err(StopReason::Stuck(format!("一直停在「{}」", screen.label())));
+                    }
+                    self.handle(screen, m.region.center(), &frame)?;
+                    last_known = self.clock.now();
+                }
+            }
+            self.sleep(ms(500))?;
+        }
+    }
+
+    fn handle(&mut self, screen: Screen, found_at: Point, frame: &Frame) -> Res<()> {
+        match screen {
+            Screen::Stamina => return Err(StopReason::ApEmpty),
+            Screen::Withdraw => return Err(StopReason::Defeated),
+            Screen::InventoryFull => return Err(StopReason::InventoryFull),
+            Screen::OutOfPods => {
+                self.finish_run();
+                return Err(StopReason::QuestClosed);
+            }
+            Screen::Battle => self.play_turn(frame)?,
+            Screen::Menu => {
+                self.before_next_run()?;
+                self.open_quest(frame)?;
+                self.sleep(ms(2500))?;
+            }
+            Screen::Repeat => {
+                self.before_next_run()?;
+                self.log("連續出擊");
+                self.tap(frame, found_at)?;
+                self.sleep(ms(2500))?;
+            }
+            Screen::Support => self.pick_support(frame)?,
+            Screen::Party => {
+                if self.profile.as_ref().is_some_and(|p| !p.party_matches(frame)) {
+                    return Err(StopReason::WrongParty);
+                }
+                if self.cfg.dry_run {
+                    return Err(StopReason::DryRun);
+                }
+                self.log("開始關卡");
+                self.tap(frame, loc::START_QUEST)?;
+                self.sleep(ms(2000))?;
+            }
+            Screen::Retry => {
+                self.log("連線中斷，重試");
+                self.tap(frame, found_at)?;
+                self.sleep(ms(2000))?;
+            }
+            Screen::Bond | Screen::Result | Screen::QuestReward => self.tap(frame, loc::RESULT_NEXT)?,
+            Screen::Drops => self.tap(frame, loc::MAT_REWARDS.center())?,
+            Screen::FriendRequest => self.tap(frame, loc::FRIEND_REQUEST_REJECT)?,
+            Screen::InterludeEnd => self.tap(frame, loc::INTERLUDE_CLOSE)?,
+            Screen::CeDetails => self.tap(frame, loc::CE_DETAILS_CLOSE)?,
+            Screen::Bond10 | Screen::RankUp => self.tap(frame, loc::CENTER)?,
+            Screen::StorySkip => {
+                if !self.cfg.skip_story {
+                    return Err(StopReason::Story);
+                }
+                self.tap(frame, loc::STORY_SKIP_TAP)?;
+                self.sleep(ms(500))?;
+                self.tap(frame, loc::STORY_SKIP_YES)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_run(&mut self) {
+        if self.stage.finish() {
+            self.runs += 1;
+            self.log(format!("完成第 {} 場", self.runs));
+            self.emit_stats();
+        }
+    }
+
+    fn before_next_run(&mut self) -> Res<()> {
+        self.finish_run();
+        if self.runs >= self.cfg.max_runs {
+            return Err(StopReason::RunLimit);
+        }
+        Ok(())
+    }
+
+    fn pick_support(&mut self, frame: &Frame) -> Res<()> {
+        self.sleep(ms(500))?;
+        let timeout = match self.cfg.support {
+            SupportMode::Demo => {
+                self.pick_demo_support()?;
+                Duration::from_secs(10)
+            }
+            SupportMode::First => {
+                self.log("選擇第一位助戰");
+                self.tap(frame, loc::SUPPORT_FIRST)?;
+                Duration::from_secs(10)
+            }
+            SupportMode::Manual => {
+                self.log("請在遊戲中選擇助戰");
+                MANUAL_SUPPORT_TIMEOUT
+            }
+        };
+        if !self.wait_until(timeout, |f, t| !is_screen(f, t, Screen::Support))? {
+            return Err(StopReason::Stuck("助戰選擇畫面沒有離開".into()));
+        }
+        Ok(())
+    }
+
+    /// 有示範就在列表中找同一關，否則點最上方。
+    fn open_quest(&mut self, frame: &Frame) -> Res<()> {
+        let Some(p) = self.profile.clone().filter(|p| p.quest.is_some()) else {
+            self.log("選擇最上方的關卡");
+            return self.tap(frame, loc::MENU_FIRST_QUEST);
+        };
+        if let Some(m) = p.find_quest(frame) {
+            self.log("選擇示範的關卡");
+            return self.tap(frame, m.region.center());
+        }
+        self.log("捲動列表尋找示範的關卡");
+        let (low, high) = loc::QUEST_SWIPE;
+        for (from, to) in [(low, high), (high, low)] {
+            for _ in 0..QUEST_SCROLLS {
+                let (frame, moved) = self.scroll(from, to, loc::QUEST_LIST, Screen::Menu)?;
+                if let Some(m) = p.find_quest(&frame) {
+                    self.log("選擇示範的關卡");
+                    return self.tap(&frame, m.region.center());
+                }
+                if !moved {
+                    break;
+                }
+            }
+        }
+        Err(StopReason::QuestNotFound)
+    }
+
+    fn pick_demo_support(&mut self) -> Res<()> {
+        let profile = self.profile.clone().ok_or(StopReason::SupportNotFound)?;
+        let class_tab = profile.support.as_ref().and_then(|p| p.class_tab);
+        self.log("尋找示範時的助戰");
+        for refresh in 0..=SUPPORT_REFRESHES {
+            let frame = self.require(Screen::Support)?;
+            if let Some((x, y)) = class_tab {
+                self.tap(&frame, crate::geom::pt(x, y))?;
+                self.sleep(ms(1200))?;
+            }
+            let mut frame = self.require(Screen::Support)?;
+            for _ in 0..SUPPORT_SCROLLS {
+                if let Some(row) = profile.find_support(&frame, &self.tpl) {
+                    self.log("找到相同的助戰");
+                    let p = crate::geom::pt(1200, row.region.y + 120);
+                    return self.tap(&frame, p);
+                }
+                let (next, moved) =
+                    self.scroll(loc::SUPPORT_SWIPE.0, loc::SUPPORT_SWIPE.1, loc::SUPPORT_LIST, Screen::Support)?;
+                frame = next;
+                if !moved {
+                    break;
+                }
+            }
+            if refresh < SUPPORT_REFRESHES {
+                self.refresh_supports(refresh + 1)?;
+            }
+        }
+        Err(StopReason::SupportNotFound)
+    }
+
+    /// 更新助戰列表。只有看到確認視窗才按「是」。
+    fn refresh_supports(&mut self, count: u32) -> Res<()> {
+        if let Some(t) = self.last_refresh {
+            let wait = (t + REFRESH_COOLDOWN).saturating_sub(self.clock.now());
+            self.sleep(wait)?;
+        }
+        self.log(format!("更新助戰列表（第 {count} 次）"));
+        let frame = self.require(Screen::Support)?;
+        self.tap(&frame, loc::SUPPORT_REFRESH)?;
+        let confirm = |f: &Frame, t: &Templates| f.find(t.get(Tpl::Confirm), loc::CONFIRM, MIN_SCORE).is_some();
+        if !self.wait_until(ms(4000), confirm)? {
+            return Err(StopReason::OutOfSync("更新助戰列表時沒有出現確認視窗".into()));
+        }
+        let frame = self.frame()?;
+        if !confirm(&frame, &self.tpl) {
+            return Err(StopReason::OutOfSync("更新助戰列表的確認視窗消失了".into()));
+        }
+        self.tap(&frame, loc::CONFIRM_YES)?;
+        self.last_refresh = Some(self.clock.now());
+        self.sleep(ms(1000))?;
+        let listed = |f: &Frame, t: &Templates| !confirm(f, t) && !support_rows(f, t).is_empty();
+        if !self.wait_until(ms(20_000), listed)? {
+            return Err(StopReason::OutOfSync("助戰列表沒有載入".into()));
+        }
+        self.sleep(ms(500))
+    }
+
+    /// 捲動一次，回傳新畫面與內容是否有移動。
+    fn scroll(&mut self, from: Point, to: Point, list: Region, screen: Screen) -> Res<(Frame, bool)> {
+        let before = self.require(screen)?;
+        self.dev.swipe(before.to_device(from), before.to_device(to), 900)?;
+        self.sleep(ms(900))?;
+        let after = self.require(screen)?;
+        let same = match_best(&after.crop(list), &before.crop(list)).is_some_and(|m| m.0 > 0.985);
+        Ok((after, !same))
+    }
+
+    // ---- 戰鬥 ----
+
+    fn play_turn(&mut self, frame: &Frame) -> Res<()> {
+        self.sleep(ms(500))?;
+        if !self.stage.next_turn(frame, &self.tpl) {
+            self.log("讀不到波數，假設仍在同一波");
+        }
+        let (wave, turn) = self.stage.current().unwrap_or_default();
+        self.log(format!("第 {} 波第 {} 回合", wave + 1, turn + 1));
+        self.emit_stats();
+        let plan = self.script.turn(wave, turn);
+        let plan = self.consult(plan, wave, turn, When::BeforeSkills)?;
+        for a in &plan.actions {
+            self.act(a)?;
+        }
+        let rest = Turn { actions: vec![], ..plan };
+        let rest = self.consult(rest, wave, turn, When::BeforeAttack)?;
+        for a in &rest.actions {
+            self.act(a)?;
+        }
+        self.attack(&rest)
+    }
+
+    /// 這個時間點有注意事項時，請 AI 看畫面決定要不要調整。AI 失敗就停下，不自行猜測。
+    fn consult(&mut self, plan: Turn, wave: usize, turn: usize, when: When) -> Res<Turn> {
+        let notes: Vec<Watch> = self
+            .profile
+            .iter()
+            .flat_map(|p| p.watch.iter().filter(|w| w.applies(wave, turn, when)).cloned())
+            .collect();
+        if notes.is_empty() {
+            return Ok(plan);
+        }
+        for w in &notes {
+            self.log(format!("確認注意事項：{}", w.instruction));
+        }
+        self.require_battle()?;
+        let shot = self.dev.screenshot()?;
+        let small = image::imageops::thumbnail(&shot, 1280, 720);
+        let mut jpeg = vec![];
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85)
+            .encode_image(&small)
+            .map_err(|e| StopReason::Ai(e.to_string()))?;
+        let ai = self.ai.as_mut().ok_or_else(|| StopReason::Ai("沒有設定 AI".into()))?;
+        let notes: Vec<&Watch> = notes.iter().collect();
+        let (advice, reason) = advise(ai.as_mut(), &jpeg, &notes, &plan, when).map_err(StopReason::Ai)?;
+        match advice {
+            Advice::Follow => {
+                self.log(format!("AI：照原定操作（{reason}）"));
+                Ok(plan)
+            }
+            Advice::Change(t) => {
+                self.log(format!("AI：改為「{t}」（{reason}）"));
+                Ok(t)
+            }
+            Advice::Stop => Err(StopReason::Watch(reason)),
+        }
+    }
+
+    fn act(&mut self, a: &Action) -> Res<()> {
+        let frame = self.require_battle()?;
+        match *a {
+            Action::Servant { skill, target } => {
+                self.log(format!("從者 {} 技能 {}", skill / 3 + 1, skill % 3 + 1));
+                self.tap(&frame, loc::servant_skill(skill))?;
+                self.finish_skill(target)
+            }
+            Action::Master { skill, target } => {
+                self.log(format!("御主技能 {}", skill + 1));
+                self.open_master(&frame)?;
+                self.tap(&frame, loc::master_skill(self.stage.master_x(), skill))?;
+                self.finish_skill(target)
+            }
+            Action::OrderChange { front, back } => {
+                self.log(format!("換人：前排 {} ↔ 後排 {}", front + 1, back + 1));
+                self.open_master(&frame)?;
+                self.tap(&frame, loc::master_skill(self.stage.master_x(), 2))?;
+                self.confirm_skill()?;
+                self.sleep(ms(500))?;
+                self.tap(&frame, loc::order_member(front))?;
+                self.sleep(ms(200))?;
+                self.tap(&frame, loc::order_member(back + 3))?;
+                self.sleep(ms(300))?;
+                self.tap(&frame, loc::ORDER_CHANGE_OK)?;
+                self.sleep(ms(300))?;
+                self.tap(&frame, loc::CLOSE_EXTRA)?;
+                self.wait_battle_back()?;
+                self.sleep(ms(1500))
+            }
+            Action::Enemy(i) => {
+                self.tap(&frame, loc::enemy(i))?;
+                self.sleep(ms(500))?;
+                self.tap(&frame, loc::CLOSE_EXTRA)?;
+                self.sleep(ms(300))
+            }
+        }
+    }
+
+    fn open_master(&mut self, frame: &Frame) -> Res<()> {
+        self.tap(frame, loc::master_open(self.stage.master_x()))?;
+        self.sleep(ms(1500))
+    }
+
+    fn confirm_skill(&mut self) -> Res<()> {
+        self.sleep(ms(400))?;
+        let frame = self.frame()?;
+        if frame.find(self.tpl.get(Tpl::SkillUse), loc::SKILL_USE, MIN_SCORE).is_some() {
+            self.tap(&frame, loc::SKILL_OK)?;
+        }
+        Ok(())
+    }
+
+    fn finish_skill(&mut self, target: Option<usize>) -> Res<()> {
+        self.confirm_skill()?;
+        let frame = self.frame()?;
+        if let Some(t) = target {
+            self.sleep(ms(500))?;
+            self.tap(&frame, loc::skill_target(t))?;
+        }
+        // 技能冷卻中會跳出說明視窗，點這裡關閉；同時可加速動畫
+        self.tap(&frame, loc::CLOSE_EXTRA)?;
+        self.wait_battle_back()
+    }
+
+    fn require_battle(&mut self) -> Res<Frame> {
+        self.require(Screen::Battle)
+    }
+
+    fn require(&mut self, screen: Screen) -> Res<Frame> {
+        let frame = self.frame()?;
+        if is_screen(&frame, &self.tpl, screen) {
+            Ok(frame)
+        } else {
+            Err(StopReason::OutOfSync(format!("預期在「{}」", screen.label())))
+        }
+    }
+
+    fn wait_battle_back(&mut self) -> Res<()> {
+        self.wait_until(ms(2000), |f, t| !is_screen(f, t, Screen::Battle))?;
+        if self.wait_until(ms(20_000), |f, t| is_screen(f, t, Screen::Battle))? {
+            self.sleep(ms(300))
+        } else {
+            Err(StopReason::OutOfSync("使用技能後沒有回到戰鬥指令畫面".into()))
+        }
+    }
+
+    fn attack(&mut self, plan: &Turn) -> Res<()> {
+        let mut left = false;
+        for _ in 0..2 {
+            let frame = self.require_battle()?;
+            self.tap(&frame, loc::ATTACK)?;
+            left = self.wait_until(ms(5000), |f, t| !is_screen(f, t, Screen::Battle))?;
+            if left {
+                break;
+            }
+        }
+        if !left {
+            return Err(StopReason::OutOfSync("按下 Attack 沒有反應".into()));
+        }
+        self.sleep(ms(1500))?;
+
+        let mut frame = self.frame()?;
+        let mut hand = cards::read_cards(&frame, &self.tpl);
+        for _ in 0..5 {
+            if hand.iter().filter(|c| c.kind.is_some() || c.stunned).count() == 5 {
+                break;
+            }
+            self.sleep(ms(700))?;
+            frame = self.frame()?;
+            hand = cards::read_cards(&frame, &self.tpl);
+        }
+        let known = hand.iter().filter(|c| c.kind.is_some() || c.stunned).count();
+        if known < 3 {
+            return Err(StopReason::OutOfSync(format!("只認出 {known} 張指令卡")));
+        }
+        self.log(format!("指令卡：{}", describe(&hand)));
+
+        let picks = cards::order(&hand, &self.colors);
+        let (before, after) = picks.split_at(plan.cards_before_np);
+        for &c in before {
+            self.tap_card(&frame, loc::card(c))?;
+        }
+        for &n in &plan.nps {
+            self.log(format!("寶具 {}", n + 1));
+            self.tap_card(&frame, loc::np(n))?;
+        }
+        let fill = 3 - plan.cards_before_np - plan.nps.len();
+        for &c in &after[..fill] {
+            self.tap_card(&frame, loc::card(c))?;
+        }
+        if plan.nps.is_empty() {
+            return Ok(());
+        }
+        // 寶具可能還沒集滿：若仍停在選卡畫面，用剩下的卡補足
+        self.sleep(ms(1000))?;
+        for &c in &after[fill..] {
+            let frame = self.frame()?;
+            let still = cards::read_cards(&frame, &self.tpl).iter().filter(|c| c.kind.is_some()).count();
+            if still < 2 || detect(&frame, &self.tpl).is_some() {
+                break;
+            }
+            self.log("寶具無法使用，改用指令卡補足");
+            self.tap(&frame, loc::NP_WARNING_CLOSE)?;
+            self.sleep(ms(300))?;
+            self.tap_card(&frame, loc::card(c))?;
+            self.sleep(ms(700))?;
+        }
+        Ok(())
+    }
+
+    fn tap_card(&mut self, frame: &Frame, p: Point) -> Res<()> {
+        self.tap(frame, p)?;
+        self.sleep(ms(350))
+    }
+
+    // ---- 基礎操作 ----
+
+    fn frame(&mut self) -> Res<Frame> {
+        self.check_cancel()?;
+        let shot = self.dev.screenshot()?;
+        let frame = Frame::new(&shot)?;
+        (self.on_event)(Event::Frame(Arc::new(shot)));
+        Ok(frame)
+    }
+
+    /// 輪詢直到條件成立。等待期間若出現會花費資源的對話框就停止，斷線則重試。
+    fn wait_until(&mut self, timeout: Duration, ok: impl Fn(&Frame, &Templates) -> bool) -> Res<bool> {
+        let start = self.clock.now();
+        loop {
+            let frame = self.frame()?;
+            for (s, r) in [(Screen::Stamina, StopReason::ApEmpty), (Screen::Withdraw, StopReason::Defeated)] {
+                if is_screen(&frame, &self.tpl, s) {
+                    return Err(r);
+                }
+            }
+            if let Some(m) = frame.find(self.tpl.get(Tpl::Retry), loc::RETRY, MIN_SCORE) {
+                self.log("連線中斷，重試");
+                self.tap(&frame, m.region.center())?;
+                self.sleep(ms(2000))?;
+                if self.clock.now() - start > timeout {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if ok(&frame, &self.tpl) {
+                return Ok(true);
+            }
+            if self.clock.now() - start > timeout {
+                return Ok(false);
+            }
+            self.sleep(ms(200))?;
+        }
+    }
+
+    fn check_foreground(&mut self) -> Res<()> {
+        let now = self.clock.now();
+        if self.last_fg_check.is_some_and(|t| now - t < FOREGROUND_CHECK_EVERY) {
+            return Ok(());
+        }
+        let pkg = self.dev.foreground_package()?;
+        self.last_fg_check = Some(now);
+        match pkg {
+            Some(p) if self.cfg.server.packages().contains(&p.as_str()) => Ok(()),
+            p => Err(StopReason::WrongApp(p.unwrap_or_else(|| "未知".into()))),
+        }
+    }
+
+    fn tap(&mut self, frame: &Frame, p: Point) -> Res<()> {
+        self.check_cancel()?;
+        let (x, y) = frame.to_device(p);
+        self.dev.tap(x, y)?;
+        Ok(())
+    }
+
+    fn check_cancel(&self) -> Res<()> {
+        if self.cancel.load(Ordering::Relaxed) {
+            Err(StopReason::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// 可中斷的等待。
+    fn sleep(&self, d: Duration) -> Res<()> {
+        let end = self.clock.now() + d;
+        loop {
+            self.check_cancel()?;
+            let left = end.saturating_sub(self.clock.now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            self.clock.sleep(left.min(ms(100)));
+        }
+    }
+
+    fn log(&mut self, msg: impl Into<String>) {
+        (self.on_event)(Event::Log(msg.into()));
+    }
+
+    fn emit_stats(&mut self) {
+        let (wave, turn) = self.stage.current().map_or((0, 0), |(w, t)| (w + 1, t + 1));
+        (self.on_event)(Event::Stats(Stats { runs: self.runs, max_runs: self.cfg.max_runs, wave, turn }));
+    }
+}
+
+fn describe(hand: &[cards::Card]) -> String {
+    hand.iter()
+        .map(|c| {
+            let k = match c.kind {
+                Some(CardType::Buster) => "B",
+                Some(CardType::Arts) => "A",
+                Some(CardType::Quick) => "Q",
+                None if c.stunned => "暈",
+                None => "?",
+            };
+            let a = match c.affinity {
+                cards::Affinity::Weak => "↑",
+                cards::Affinity::Normal => "",
+                cards::Affinity::Resist => "↓",
+            };
+            format!("{k}{a}")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}

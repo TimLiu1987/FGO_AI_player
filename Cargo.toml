@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = ["crates/aifgo-core", "crates/aifgo-cli", "crates/aifgo-ai", "apps/desktop/src-tauri"]
+default-members = ["crates/aifgo-core", "crates/aifgo-cli", "crates/aifgo-ai"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+aifgo-ai = { path = "crates/aifgo-ai" }
+aifgo-core = { path = "crates/aifgo-core" }
+anyhow = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+# 影像比對在未最佳化時太慢，開發版也開啟最佳化
+[profile.dev]
+opt-level = 2

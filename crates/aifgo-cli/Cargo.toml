@@ -1,0 +1,16 @@
+[package]
+name = "aifgo-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "aifgo"
+path = "src/main.rs"
+
+[dependencies]
+aifgo-ai.workspace = true
+aifgo-core.workspace = true
+anyhow.workspace = true
+clap = { version = "4", features = ["derive"] }
+ctrlc = "3"
+image.workspace = true

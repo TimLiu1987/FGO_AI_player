@@ -1,0 +1,15 @@
+[package]
+name = "aifgo-desktop"
+version.workspace = true
+edition.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+aifgo-ai.workspace = true
+aifgo-core.workspace = true
+base64 = "0.22"
+image.workspace = true
+serde.workspace = true
+tauri = { version = "2", features = [] }

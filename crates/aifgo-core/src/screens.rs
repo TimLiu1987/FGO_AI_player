@@ -1,0 +1,112 @@
+//! 判斷目前在哪個畫面。
+
+use serde::Serialize;
+
+use crate::geom::Region;
+use crate::locations as loc;
+use crate::templates::{Templates, Tpl};
+use crate::vision::{Frame, Match};
+
+pub const MIN_SCORE: f32 = 0.8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Screen {
+    /// 體力不足對話框，含聖晶石選項。
+    Stamina,
+    /// 敗北後的撤退對話框，含聖晶石復活選項。
+    Withdraw,
+    InventoryFull,
+    Retry,
+    Battle,
+    Menu,
+    Bond,
+    Result,
+    Drops,
+    QuestReward,
+    Support,
+    /// 出發前的隊伍確認。
+    Party,
+    Repeat,
+    OutOfPods,
+    InterludeEnd,
+    StorySkip,
+    FriendRequest,
+    Bond10,
+    CeDetails,
+    RankUp,
+}
+
+impl Screen {
+    pub fn label(self) -> &'static str {
+        match self {
+            Screen::Stamina => "體力不足",
+            Screen::Withdraw => "戰鬥敗北",
+            Screen::InventoryFull => "持有數已滿",
+            Screen::Retry => "連線重試",
+            Screen::Battle => "戰鬥中（可行動）",
+            Screen::Menu => "關卡列表",
+            Screen::Bond => "羈絆結算",
+            Screen::Result => "戰鬥結果",
+            Screen::Drops => "掉落物",
+            Screen::QuestReward => "關卡報酬",
+            Screen::Support => "選擇助戰",
+            Screen::Party => "隊伍確認",
+            Screen::Repeat => "連續出擊",
+            Screen::OutOfPods => "次數已用完",
+            Screen::InterludeEnd => "幕間結束",
+            Screen::StorySkip => "劇情",
+            Screen::FriendRequest => "好友申請",
+            Screen::Bond10 => "羈絆禮裝",
+            Screen::CeDetails => "禮裝詳細",
+            Screen::RankUp => "強化完成",
+        }
+    }
+}
+
+/// 判斷順序：會花費資源的對話框最優先。
+const RULES: &[(Screen, Tpl, Region, f32)] = &[
+    (Screen::Stamina, Tpl::Stamina, loc::STAMINA, MIN_SCORE),
+    (Screen::Withdraw, Tpl::Withdraw, loc::WITHDRAW, MIN_SCORE),
+    (Screen::InventoryFull, Tpl::InventoryFull, loc::INVENTORY_FULL, MIN_SCORE),
+    (Screen::Retry, Tpl::Retry, loc::RETRY, MIN_SCORE),
+    (Screen::Battle, Tpl::Battle, loc::BATTLE, MIN_SCORE),
+    (Screen::Repeat, Tpl::Repeat, loc::REPEAT, MIN_SCORE),
+    (Screen::OutOfPods, Tpl::Close, loc::OUT_OF_PODS, MIN_SCORE),
+    (Screen::InterludeEnd, Tpl::Close, loc::INTERLUDE_END, MIN_SCORE),
+    (Screen::FriendRequest, Tpl::FriendRequest, loc::FRIEND_REQUEST, MIN_SCORE),
+    (Screen::Menu, Tpl::Menu, loc::MENU, MIN_SCORE),
+    (Screen::Bond, Tpl::Bond, loc::BOND, MIN_SCORE),
+    (Screen::Result, Tpl::Result, loc::RESULT, MIN_SCORE),
+    (Screen::Result, Tpl::MasterLevelUp, loc::MASTER_LEVEL_UP, MIN_SCORE),
+    (Screen::Result, Tpl::MasterExp, loc::MASTER_EXP, MIN_SCORE),
+    (Screen::Drops, Tpl::MatRewards, loc::MAT_REWARDS, MIN_SCORE),
+    (Screen::QuestReward, Tpl::QuestReward, loc::QUEST_REWARD, MIN_SCORE),
+    (Screen::Support, Tpl::SupportScreen, loc::SUPPORT, 0.85),
+    (Screen::Party, Tpl::Party, loc::PARTY, 0.85),
+    (Screen::StorySkip, Tpl::StorySkip, loc::STORY_SKIP, MIN_SCORE),
+    (Screen::Bond10, Tpl::Bond10, loc::BOND10, MIN_SCORE),
+    (Screen::CeDetails, Tpl::CeDetails, loc::CE_DETAILS, MIN_SCORE),
+    (Screen::RankUp, Tpl::RankUp, loc::RANK_UP, MIN_SCORE),
+];
+
+pub fn detect(frame: &Frame, t: &Templates) -> Option<(Screen, Match)> {
+    RULES
+        .iter()
+        .find_map(|&(s, tpl, r, min)| frame.find(t.get(tpl), r, min).map(|m| (s, m)))
+}
+
+pub fn is_screen(frame: &Frame, t: &Templates, screen: Screen) -> bool {
+    RULES
+        .iter()
+        .filter(|r| r.0 == screen)
+        .any(|&(_, tpl, r, min)| frame.find(t.get(tpl), r, min).is_some())
+}
+
+/// 每個樣板的最佳分數，供校正與除錯。
+pub fn scores(frame: &Frame, t: &Templates) -> Vec<(Screen, Tpl, f32)> {
+    RULES
+        .iter()
+        .map(|&(s, tpl, r, _)| (s, tpl, frame.best(t.get(tpl), r).map_or(0.0, |m| m.score)))
+        .collect()
+}

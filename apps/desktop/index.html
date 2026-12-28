@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>AiFGO</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <form id="settings" class="side">
+      <section>
+        <h2>裝置</h2>
+        <label>ADB 位址
+          <div class="row">
+            <input name="serial" spellcheck="false" autocomplete="off" required />
+            <button type="button" id="check">檢查連線</button>
+          </div>
+        </label>
+        <p id="device" class="note" role="status">尚未檢查</p>
+      </section>
+
+      <section>
+        <h2>打法</h2>
+        <label>使用
+          <select name="profile"><option value="">手動設定腳本</option></select>
+        </label>
+        <div class="row">
+          <button type="button" id="teach">示範新打法</button>
+          <button type="button" id="remove" hidden>刪除</button>
+        </div>
+        <div id="teach-form" class="box" hidden>
+          <label>名稱 <input name="demo_name" maxlength="60" placeholder="例如：90+ 弓階三回合" autocomplete="off" /></label>
+          <label class="check"><input name="voice" type="checkbox" checked /> 邊打邊口頭說明</label>
+          <p class="note">停在關卡列表，按「開始示範」後到 BlueStacks 自己打一場。可以邊打邊說哪些要注意、哪些可以忽略。語音只在這台電腦上辨識，錄音不存檔。</p>
+          <button type="button" id="demo" class="primary">開始示範</button>
+        </div>
+      </section>
+
+      <section>
+        <h2>刷關</h2>
+        <label>場數
+          <input name="max_runs" type="number" min="1" max="999" required />
+        </label>
+        <label>助戰
+          <select name="support">
+            <option value="manual">我自己選</option>
+            <option value="first">自動選第一位</option>
+            <option value="demo" hidden>和示範相同</option>
+          </select>
+        </label>
+        <label>戰鬥腳本
+          <textarea name="script" rows="3" spellcheck="false" placeholder="ab2,#,c4,#,56"></textarea>
+        </label>
+        <details>
+          <summary>腳本寫法</summary>
+          <dl>
+            <dt>a–i</dt><dd>三名從者的技能，每人三個</dd>
+            <dt>j–l</dt><dd>御主技能</dd>
+            <dt>1–3</dt><dd>接在技能後，指定目標</dd>
+            <dt>4–6</dt><dd>寶具</dd>
+            <dt>n1</dt><dd>寶具前先出 1 張卡</dd>
+            <dt>x13</dt><dd>前排 1 換後排 3</dd>
+            <dt>t2</dt><dd>鎖定敵人 2</dd>
+            <dt>,</dt><dd>下一回合</dd>
+            <dt>,#,</dt><dd>下一波</dd>
+          </dl>
+          <p class="note">留空則只出指令卡。</p>
+        </details>
+        <label>色卡順序
+          <input name="color_order" maxlength="3" pattern="[BAQbaq]{3}" title="B、A、Q 各一次，例如 BAQ" required />
+        </label>
+        <label class="check"><input name="dry_run" type="checkbox" /> 試跑：停在出發前，不消耗體力</label>
+        <label class="check"><input name="skip_story" type="checkbox" /> 自動跳過劇情</label>
+      </section>
+
+      <section>
+        <h2>AI</h2>
+        <label>供應商
+          <select name="ai_provider">
+            <option value="">不使用</option>
+            <option value="claude">Claude</option>
+            <option value="gemini">Gemini</option>
+            <option value="local">本地 AI（OpenAI 相容）</option>
+          </select>
+        </label>
+        <div id="ai-fields" class="box" hidden>
+          <label id="ai-url">網址 <input name="ai_url" spellcheck="false" autocomplete="off" /></label>
+          <label>API key
+            <div class="row">
+              <input name="ai_key" type="password" autocomplete="off" placeholder="已存過就留空" />
+              <button type="button" id="save-key">儲存</button>
+            </div>
+          </label>
+          <label>模型
+            <div class="row">
+              <input name="ai_model" list="models" spellcheck="false" autocomplete="off" />
+              <button type="button" id="load-models">讀取清單</button>
+            </div>
+          </label>
+          <datalist id="models"></datalist>
+          <p id="ai-status" class="note" role="status">API key 存在系統鑰匙圈。口說的文字，以及注意事項需要的戰鬥畫面，會傳給你選的 AI。</p>
+        </div>
+      </section>
+
+      <div class="actions">
+        <button type="submit" id="start" class="primary">開始</button>
+        <button type="button" id="stop" disabled>停止</button>
+      </div>
+      <p class="note">體力不足或敗北時會停止，不會使用蘋果、令咒或聖晶石。</p>
+    </form>
+
+    <main>
+      <div class="status">
+        <strong id="screen">待命</strong>
+        <span id="progress"></span>
+      </div>
+      <div class="preview"><img id="preview" alt="遊戲畫面" hidden /><p id="empty">檢查連線後會顯示遊戲畫面</p></div>
+      <section id="review" class="box" hidden></section>
+      <ol id="log" aria-label="執行紀錄" aria-live="polite"></ol>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
