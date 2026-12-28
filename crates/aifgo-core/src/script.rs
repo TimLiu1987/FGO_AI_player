@@ -3,10 +3,13 @@
 //! - `a`..`i` 從者技能、`j`..`l` 御主技能，後面可接目標 `1`..`3`
 //! - `x13` 換人（前排 1 換後排 3）、`t2` 指定敵人
 //! - `4`..`6` 寶具、`n1` 寶具前先出幾張卡、`0` 不做任何事
+//! - `[BBB]` 寫在回合最後：指令卡要湊的組合，寶具也算一張；`[BBB>BAQ]` 代表湊不到再試下一組
 //! - `,` 下一回合、`,#,` 下一波
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::cards::Combo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -22,6 +25,7 @@ pub struct Turn {
     pub actions: Vec<Action>,
     pub nps: Vec<usize>,
     pub cards_before_np: usize,
+    pub combo: Combo,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -135,7 +139,13 @@ fn turn_text(t: &Turn) -> String {
             s += &(n + 4).to_string();
         }
     }
-    if s.is_empty() { "0".into() } else { s }
+    if s.is_empty() {
+        s.push('0');
+    }
+    if !t.combo.is_empty() {
+        s += &format!("[{}]", t.combo);
+    }
+    s
 }
 
 fn digit(c: Option<char>, min: u32, max: u32, what: &str) -> Result<usize, String> {
@@ -157,7 +167,7 @@ fn parse_turn(s: &str) -> Result<Turn, String> {
             'a'..='l' => {
                 let i = c as usize - 'a' as usize;
                 let target = it.next_if(|c| matches!(c, '1'..='3')).map(|c| c as usize - '1' as usize);
-                if it.peek().is_some_and(|c| matches!(c, '(' | '[' | '7' | '8')) {
+                if it.peek().is_some_and(|c| matches!(c, '(' | '7' | '8')) {
                     return Err("尚未支援特殊目標或多重目標".into());
                 }
                 out.actions.push(if i < 9 {
@@ -186,6 +196,17 @@ fn parse_turn(s: &str) -> Result<Turn, String> {
                 out.cards_before_np = digit(it.next(), 1, 2, "寶具前的出卡數")? + 1;
             }
             '0' => {}
+            '[' => {
+                let rest: String = it.by_ref().collect();
+                let (combo, after) = rest.split_once(']').ok_or("「[」後面少了「]」")?;
+                if !after.is_empty() {
+                    return Err("指令卡組合 [ ] 只能寫一個，而且要放在回合最後".into());
+                }
+                if combo.is_empty() {
+                    return Err("[ ] 裡要寫指令卡組合，例如 [BBB]".into());
+                }
+                out.combo = Combo::try_from(combo.to_string())?;
+            }
             'o' => return Err("不支援使用令咒".into()),
             _ => return Err(format!("看不懂「{c}」")),
         }
@@ -228,6 +249,25 @@ mod tests {
         let s = Script::parse(text).unwrap();
         assert_eq!(s.to_string(), text);
         assert_eq!(Script::parse(&s.to_string()).unwrap(), s);
+    }
+
+    #[test]
+    fn card_combos_round_trip() {
+        let text = "abc24[BBB],#,abch14[BBB],#,f2de2gj5[BBB>BAQ]";
+        let s = Script::parse(text).unwrap();
+        assert_eq!(s.to_string(), text);
+        assert_eq!(s.turn(2, 0).combo.0.len(), 2);
+        assert_eq!((s.turn(0, 0).nps, s.turn(0, 0).actions.len()), (vec![0], 3));
+        for (text, shown) in [("abc[bbb]", "abc[BBB]"), ("[BBB]", "0[BBB]"), ("0[aaa > abq]", "0[AAA>ABQ]"), ("n14[QQQ],a", "n14[QQQ],a")] {
+            let s = Script::parse(text).unwrap();
+            assert_eq!(s.to_string(), shown);
+            assert_eq!(Script::parse(shown).unwrap(), s);
+        }
+        for bad in ["4[BB]", "4[BBBB]", "4[BBX]", "4[]", "4[BBB>]", "4[BBB", "4BBB]", "[BBB]4", "4[BBB][AAA]", "a[Ct]"] {
+            let e = Script::parse(bad).unwrap_err();
+            println!("{bad}: {e}");
+        }
+        assert!(Script::parse("a[Ct]").unwrap_err().msg.contains("指令卡組合「Ct」"));
     }
 
     #[test]

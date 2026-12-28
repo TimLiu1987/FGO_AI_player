@@ -111,6 +111,23 @@ impl Frame {
     pub fn find(&self, template: &GrayImage, r: Region, min_score: f32) -> Option<Match> {
         self.best(template, r).filter(|m| m.score >= min_score)
     }
+
+    /// 比對一行文字：整體之外，每個字也都要符合，避免只差一個字時仍有高分。
+    pub fn find_text(&self, template: &GrayImage, r: Region, min_score: f32) -> Option<Match> {
+        let m = self.find(template, r, min_score)?;
+        let found = self.crop(m.region);
+        let (w, h) = template.dimensions();
+        // 一個字大約和行高同寬
+        let n = (w as f32 / h as f32).round().max(1.0) as u32;
+        let part = |img: &GrayImage, i: u32| imageops::crop_imm(img, w * i / n, 0, w / n, h).to_image();
+        (0..n).all(|i| match_best(&part(&found, i), &part(template, i)).is_some_and(|s| s.0 >= min_score)).then_some(m)
+    }
+
+    /// 和樣板差不多亮。相似度不受亮度影響，變暗的選項要另外判斷。
+    pub fn is_lit(&self, template: &GrayImage, m: &Match) -> bool {
+        let mean = |g: &GrayImage| g.pixels().map(|p| p.0[0] as f32).sum::<f32>() / g.len().max(1) as f32;
+        mean(&self.crop(m.region)) >= mean(template) * 0.8
+    }
 }
 
 /// 樣板兩邊都大於這個尺寸才值得先做半解析度粗篩。

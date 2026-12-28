@@ -50,6 +50,11 @@ pub fn party_member(i: usize) -> Region {
 }
 
 pub const STAMINA: Region = rg(600, 200, 300, 300);
+/// AP 回復清單中道具名稱的範圍，不含圖示與持有數量。
+pub const RECOVERY_NAMES: Region = rg(880, 220, 400, 927);
+/// 使用道具的確認視窗：第一行文字，以及右側的按鈕。
+pub const RECOVERY_CONFIRM: Region = rg(780, 370, 720, 130);
+pub const RECOVERY_OK: Region = rg(1420, 1060, 520, 130);
 pub const INVENTORY_FULL: Region = rg(1000, 860, 560, 190);
 pub const OUT_OF_PODS: Region = rg(1168, 1088, 219, 72);
 pub const INTERLUDE_END: Region = rg(765, 1080, 230, 90);
@@ -83,6 +88,13 @@ pub const BATTLE: Region = rg(2105, 1259, 336, 116);
 pub const ATTACK: Point = pt(2300, 1200);
 pub const SKILL_USE: Region = rg(1070, 320, 420, 85);
 pub const SKILL_OK: Point = pt(1680, 850);
+/// 選目標視窗的標題與右上角 ✕。
+pub const TARGET_TITLE: Region = rg(920, 320, 740, 130);
+pub const TARGET_CLOSE: Point = pt(2196, 304);
+/// 角色狀態視窗的兩個分頁與右上角 ✕。
+pub const STATUS_TAB: Region = rg(450, 90, 364, 100);
+pub const EFFECTS_TAB: Region = rg(980, 90, 308, 100);
+pub const STATUS_CLOSE: Region = rg(2110, 60, 132, 132);
 pub const CLOSE_EXTRA: Point = pt(2260, 940);
 pub const BATTLE_MENU: Region = rg(2160, 360, 400, 80);
 /// 找不到戰鬥選單時的預設 x。

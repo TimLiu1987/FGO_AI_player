@@ -27,13 +27,25 @@ button:disabled, fieldset:disabled { opacity: 0.5; cursor: default; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
 .box { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
-#review { background: var(--panel); max-height: 42vh; overflow-y: auto; }
-main:has(#review:not([hidden])) .preview { max-height: 32vh; }
-#review > .row:last-child { position: sticky; bottom: -12px; margin: 0 -12px -12px; padding: 10px 12px; background: var(--panel); }
-#review ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; }
-#review li { display: grid; grid-template-columns: auto 1fr; gap: 2px 8px; align-items: start; }
-#review li > :nth-child(n + 3) { grid-column: 2; }
-#review textarea { width: 100%; font: inherit; }
+#review { background: var(--panel); overflow-y: auto; align-content: start; }
+main:has(#review:not([hidden])) { grid-template-rows: auto auto minmax(0, 1fr) minmax(64px, 12vh); }
+main:has(#review:not([hidden])) .preview { max-height: 22vh; }
+#review p { margin: 0; overflow-wrap: anywhere; }
+#review textarea { width: 100%; font: inherit; field-sizing: content; }
+.foot { position: sticky; bottom: -12px; margin: 0 -12px -12px; padding: 10px 12px; display: grid; gap: 6px; background: var(--panel); border-top: 1px solid var(--line); }
+.foot > :empty { display: none; }
+.rules { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; }
+.rules li { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 8px; align-items: start; }
+.rules li > :nth-child(n + 3) { grid-column: 2; }
+.turn { gap: 6px; padding-top: 10px; border-top: 1px solid var(--line); }
+.turn h3 { font-size: 14px; margin: 0; }
+.turn > button { justify-self: start; }
+.turn .step { padding-left: 24px; }
+.turn .check { flex-wrap: wrap; justify-self: start; }
+.cards { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; padding-left: 24px; }
+.op input:not(:checked) + span { color: var(--muted); text-decoration: line-through; }
+.said { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: start; padding-left: 24px; }
+.watch { display: grid; gap: 6px; }
 #review blockquote { margin: 0; color: var(--muted); font-size: 13px; }
 #review .row { flex-wrap: wrap; }
 .actions { display: grid; grid-template-columns: 2fr 1fr; gap: 8px; }

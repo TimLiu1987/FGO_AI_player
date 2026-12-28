@@ -71,6 +71,14 @@ pub struct Learner {
     actions: Vec<(f32, Action)>,
     /// 最近一個動作還可以接目標或換人。
     open: bool,
+    /// 最近一個技能點擊後拍到幾張畫面。
+    open_frames: u32,
+    /// 最新畫面上有選目標視窗。
+    choosing: bool,
+    /// 目標是在選目標視窗上點的。
+    target_sure: bool,
+    /// 正在看角色狀態視窗。
+    viewing: bool,
     master_open: bool,
     swap: (Option<usize>, Option<usize>),
     hand: Vec<Card>,
@@ -99,6 +107,10 @@ impl Learner {
             party: vec![],
             actions: vec![],
             open: false,
+            open_frames: 0,
+            choosing: false,
+            target_sure: false,
+            viewing: false,
             master_open: false,
             swap: (None, None),
             hand: vec![],
@@ -143,6 +155,11 @@ impl Learner {
         while matches!(self.phase, Phase::Setup | Phase::Command | Phase::Cards) {
             let Some((at, p)) = queue.pop_front() else { return };
             self.now = at;
+            if self.viewing && self.phase != Phase::Setup {
+                // 看角色狀態時的點擊都不算；點 ✕ 之後就回到原本的畫面
+                self.viewing = !loc::STATUS_CLOSE.pad(20).contains(p);
+                continue;
+            }
             match self.phase {
                 Phase::Setup => self.setup_tap(p),
                 Phase::Command => self.command_tap(p),
@@ -156,6 +173,16 @@ impl Learner {
     fn observe(&mut self, screen: Option<Screen>, frame: &Frame) -> Result<(), LearnError> {
         if screen == Some(Screen::Withdraw) {
             return Err(LearnError::Defeated);
+        }
+        self.open_frames += 1;
+        self.choosing = screen == Some(Screen::SelectTarget);
+        if screen == Some(Screen::ServantStatus) {
+            self.viewing = true;
+            return Ok(());
+        }
+        // 切換分頁的瞬間可能認不出來，看到其他畫面才算關閉
+        if screen.is_some() {
+            self.viewing = false;
         }
         let ended = matches!(
             screen,
@@ -209,6 +236,7 @@ impl Learner {
                 let known = hand.iter().filter(|c| c.kind.is_some() || c.stunned).count();
                 if known >= 3 {
                     self.gone_frames = 0;
+                    self.viewing = false;
                     self.phase = Phase::Cards;
                     if self.picks.is_empty() {
                         self.hand = hand;
@@ -332,10 +360,10 @@ impl Learner {
         if let Some((_, frame)) = &self.last {
             if self.open && frame.find(self.tpl.get(Tpl::SkillUse), loc::SKILL_USE, MIN_SCORE).is_some() {
                 if !hit(loc::SKILL_OK, 260, 90) {
-                    self.actions.pop();
-                    self.open = false;
-                    self.note("取消技能");
+                    self.cancel_skill();
                 }
+                // 按下決定才會出現選目標視窗，從這裡重新計算
+                self.open_frames = 0;
                 return;
             }
         }
@@ -353,17 +381,31 @@ impl Learner {
                     if i < 3 { self.swap.0 = Some(i) } else { self.swap.1 = Some(i - 3) }
                 }
             }
-            if let Some(i) = (0..3).find(|&i| hit(loc::skill_target(i), 180, 220)) {
+            if self.choosing && hit(loc::TARGET_CLOSE, 100, 100) {
+                self.cancel_skill();
+                return;
+            }
+            // 截圖有間隔，手快時可能沒拍到視窗：先記下來，之後以視窗上的點擊為準
+            let maybe = self.choosing || self.open_frames < 2 || self.tpl.dialogs.is_none();
+            if let Some(i) = (0..3).find(|&i| maybe && hit(loc::skill_target(i), 180, 220)) {
+                let sure = self.choosing && !self.target_sure;
                 let label = match self.actions.last_mut() {
-                    Some((_, Action::Servant { target, .. } | Action::Master { target, .. })) if target.is_none() => {
+                    Some((_, Action::Servant { target, .. } | Action::Master { target, .. }))
+                        if target.is_none() || sure =>
+                    {
+                        let changed = *target != Some(i);
                         *target = Some(i);
-                        true
+                        changed
                     }
                     _ => false,
                 };
+                self.target_sure |= self.choosing;
                 if label && !is_master_3 {
                     self.note(format!("　→ 目標 {}", i + 1));
                 }
+                return;
+            }
+            if self.choosing {
                 return;
             }
             if is_master_3 && loc::ORDER_CHANGE_AREA.contains(p) {
@@ -393,7 +435,16 @@ impl Learner {
         self.note(a.label());
         self.actions.push((self.now, a));
         self.open = open;
+        self.open_frames = 0;
+        self.choosing = false;
+        self.target_sure = false;
         self.swap = (None, None);
+    }
+
+    fn cancel_skill(&mut self) {
+        self.actions.pop();
+        self.open = false;
+        self.note("取消技能");
     }
 
     fn card_tap(&mut self, p: Point) {
@@ -440,18 +491,23 @@ impl Learner {
     }
 
     /// 完成後取得設定與需要使用者留意的事項。
-    pub fn finish(self) -> (Profile, Vec<String>) {
+    pub fn finish(mut self) -> (Profile, Vec<String>) {
         let colors = infer_colors(&self.samples);
-        let lesson = Lesson { steps: self.steps, spoken: vec![] };
+        let mut lesson = Lesson { steps: std::mem::take(&mut self.steps), ..Default::default() };
+        lesson.skipped = lesson.repeated_taps();
+        if !lesson.skipped.is_empty() {
+            let n = lesson.skipped.len();
+            self.warn(&format!("同一回合重複點的技能只保留一次，略過了 {n} 次點擊；可在 App 的教學大綱勾回來"));
+        }
         let profile = Profile {
             server: self.server,
-            script: lesson.script(&[]).to_string(),
+            script: lesson.script().to_string(),
             color_order: colors.iter().map(|c| format!("{c:?}").remove(0)).collect(),
             quest: self.quest,
             support: self.support,
             party: self.party,
-            same_servant: true,
-            same_craft_essence: true,
+            same_servant: false,
+            same_craft_essence: false,
             same_party: true,
             watch: vec![],
             lesson,

@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aifgo_core::geom::{Point, Region};
-use aifgo_core::templates::{Templates, Tpl};
-use aifgo_core::lesson::{Spoken, Watch, When};
+use aifgo_core::templates::{GoldApple, Templates, Tpl};
+use aifgo_core::cards::Combo;
+use aifgo_core::lesson::{Spoken, TurnCards, Watch, When};
 use aifgo_core::record::record;
 use aifgo_core::{locations as loc, *};
 use image::{Rgb, RgbImage};
@@ -30,12 +31,18 @@ enum S {
     Confirm,
     Party,
     Battle,
+    /// 選目標視窗，背後的 Attack 仍看得到。
+    Target,
+    /// 角色狀態視窗。
+    Status,
     Skill,
     Cards,
     Animation,
     Result,
     Repeat,
     Stamina,
+    /// 金蘋果的確認視窗。
+    AppleConfirm,
     Withdraw,
     Unknown,
 }
@@ -57,6 +64,23 @@ struct Game {
     quest_after: u32,
     support_after: u32,
     party_seed: u32,
+    /// 持有的金蘋果，以及每顆能再打幾場。
+    apples: u32,
+    apple_runs: u32,
+    /// 金蘋果那一列名稱的位置。
+    apple_y: i32,
+    /// 確認視窗看不到品名。
+    odd_confirm: bool,
+    /// 吃完後回到的畫面；`None` 為原本的畫面。
+    after_apple: Option<S>,
+    came_from: S,
+    /// 需要選目標的技能。
+    targeted: Vec<usize>,
+    /// 第幾次拍到戰鬥指令畫面時，冒出角色狀態視窗。
+    status_at: Option<u32>,
+    battle_shots: u32,
+    /// 角色狀態視窗關不掉。
+    status_stuck: bool,
 }
 
 impl Default for Game {
@@ -76,6 +100,16 @@ impl Default for Game {
             quest_after: 0,
             support_after: 0,
             party_seed: 900,
+            apples: 9,
+            apple_runs: 1,
+            apple_y: 550,
+            odd_confirm: false,
+            after_apple: None,
+            came_from: S::Menu,
+            targeted: vec![1],
+            status_at: None,
+            battle_shots: 0,
+            status_stuck: false,
         }
     }
 }
@@ -103,6 +137,23 @@ struct FakeDevice {
     game: Arc<Mutex<Game>>,
     clock: FakeClock,
     tpl: Arc<Templates>,
+}
+
+/// 角色狀態視窗的 ✕。
+const STATUS_X: Point = Point { x: 2176, y: 126 };
+
+/// 確認視窗「決定」的位置。
+const APPLE_OK: (i32, i32) = (1590, 1080);
+
+/// 金蘋果那一列的範圍；聖晶石與銀蘋果在它的上下。
+fn apple_row(y: i32) -> Region {
+    Region { x: 590, y: y - 25, w: 1380, h: 260 }
+}
+
+fn paste_at(img: &mut RgbImage, tpl: &image::GrayImage, (x0, y0): (i32, i32), light: f32) {
+    for (x, y, p) in tpl.enumerate_pixels() {
+        img.put_pixel(x0 as u32 / 2 + x, y0 as u32 / 2 + y, Rgb([(p.0[0] as f32 * light) as u8; 3]));
+    }
 }
 
 fn near(p: Point, q: Point) -> bool {
@@ -137,6 +188,12 @@ impl Device for FakeDevice {
     fn screenshot(&mut self) -> Result<RgbImage, DeviceError> {
         let mut g = self.game.lock().unwrap();
         self.advance(&mut g);
+        if g.state == S::Battle {
+            if g.status_at == Some(g.battle_shots) {
+                g.state = S::Status;
+            }
+            g.battle_shots += 1;
+        }
         let mut seed = 7u32;
         let mut img = RgbImage::from_fn(1280, 720, |_, _| {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -165,7 +222,14 @@ impl Device for FakeDevice {
                     self.paste(&mut img, Tpl::Confirm, loc::CONFIRM);
                 }
             }
-            S::Battle => {
+            S::Status => {
+                let t = Templates::load(Server::Jp);
+                let [_, tab, effects, close] = t.dialogs.as_ref().unwrap().images();
+                paste_at(&mut img, tab, (496, 112), 1.0);
+                paste_at(&mut img, effects, (1024, 112), 1.0);
+                paste_at(&mut img, close, (2140, 90), 1.0);
+            }
+            S::Battle | S::Target => {
                 self.paste(&mut img, Tpl::Battle, loc::BATTLE);
                 self.paste(&mut img, Tpl::BattleMenu, loc::BATTLE_MENU);
                 // 波數：第 N 波畫 N 條白線
@@ -177,6 +241,10 @@ impl Device for FakeDevice {
                         img.put_pixel((x + 1) as u32, (r.y / 2 + 4 + y) as u32, Rgb([255; 3]));
                     }
                 }
+                if g.state == S::Target {
+                    let t = Templates::load(Server::Jp);
+                    paste_at(&mut img, t.dialogs.as_ref().unwrap().images()[0], (968, 356), 1.0);
+                }
             }
             S::Cards => {
                 for (i, t) in [Tpl::Quick, Tpl::Arts, Tpl::Buster, Tpl::Arts, Tpl::Buster].into_iter().enumerate() {
@@ -186,7 +254,22 @@ impl Device for FakeDevice {
             }
             S::Result => self.paste(&mut img, Tpl::Result, loc::RESULT),
             S::Repeat => self.paste(&mut img, Tpl::Repeat, loc::REPEAT),
-            S::Stamina => self.paste(&mut img, Tpl::Stamina, loc::STAMINA),
+            S::Stamina => {
+                self.paste(&mut img, Tpl::Stamina, loc::STAMINA);
+                let light = if g.apples > 0 { 1.0 } else { 0.45 };
+                paste_at(&mut img, GoldApple::load(Server::Jp).unwrap().images()[0], (912, g.apple_y), light);
+            }
+            S::AppleConfirm => {
+                // 背後的關卡列表仍然露出 MENU
+                self.paste(&mut img, Tpl::Menu, loc::MENU);
+                self.paste(&mut img, Tpl::Confirm, loc::CONFIRM);
+                let apple = GoldApple::load(Server::Jp).unwrap();
+                let [_, text, ok] = apple.images();
+                if !g.odd_confirm {
+                    paste_at(&mut img, text, (836, 396), 1.0);
+                }
+                paste_at(&mut img, ok, APPLE_OK, 1.0);
+            }
             S::Withdraw => self.paste(&mut img, Tpl::Withdraw, loc::WITHDRAW),
             S::Party => {
                 self.paste(&mut img, Tpl::Party, loc::PARTY);
@@ -208,11 +291,24 @@ impl Device for FakeDevice {
         let after = |d: u64| self.clock.now() + Duration::from_millis(d);
         match s {
             S::Menu if near(p, loc::MENU_FIRST_QUEST) || loc::quest_row(QUEST_ROW).contains(p) => {
+                g.came_from = s;
                 g.state = if g.ap_runs == 0 { S::Stamina } else { S::Support };
             }
             S::Repeat if inside(p, loc::REPEAT) => {
+                g.came_from = s;
                 g.state = if g.ap_runs == 0 { S::Stamina } else { S::Support };
             }
+            S::Stamina if g.apples > 0 && inside(p, apple_row(g.apple_y)) => {
+                g.state = S::Animation;
+                g.next = Some((after(600), S::AppleConfirm));
+            }
+            S::AppleConfirm if inside(p, Region { x: APPLE_OK.0, y: APPLE_OK.1, w: 180, h: 90 }) => {
+                g.apples -= 1;
+                g.ap_runs += g.apple_runs;
+                g.state = S::Animation;
+                g.next = Some((after(2000), g.after_apple.unwrap_or(g.came_from)));
+            }
+            S::Support if inside(p, loc::SUPPORT_CLASSES) => {}
             S::Support if near(p, loc::SUPPORT_REFRESH) => g.state = S::Confirm,
             S::Confirm if near(p, loc::CONFIRM_YES) => {
                 g.refreshes += 1;
@@ -238,9 +334,21 @@ impl Device for FakeDevice {
                 g.picked = 0;
             }
             S::Battle if (0..9).any(|i| near(p, loc::servant_skill(i))) => {
+                if g.targeted.iter().any(|&i| near(p, loc::servant_skill(i))) {
+                    g.next = Some((after(600), S::Target));
+                } else {
+                    g.state = S::Skill;
+                    g.next = Some((after(2500), S::Battle));
+                }
+            }
+            // 沒有選目標視窗時，那個位置是從者頭像
+            S::Battle if (0..3).any(|i| near(p, loc::skill_target(i))) => g.state = S::Status,
+            S::Target if (0..3).any(|i| near(p, loc::skill_target(i))) => {
                 g.state = S::Skill;
                 g.next = Some((after(2500), S::Battle));
             }
+            S::Target if near(p, loc::TARGET_CLOSE) => g.state = S::Battle,
+            S::Status if near(p, STATUS_X) && !g.status_stuck => g.state = S::Battle,
             S::Cards => {
                 let is_np = (0..3).any(|i| near(p, loc::np(i)));
                 let is_card = (0..5).any(|i| near(p, loc::card(i)));
@@ -283,6 +391,8 @@ struct Outcome {
     runs: u32,
     taps: Vec<(S, Point)>,
     logs: Vec<String>,
+    swipes: u32,
+    refreshes: u32,
 }
 
 fn play(setup: impl FnOnce(&mut Game), cfg: RunConfig) -> Outcome {
@@ -299,7 +409,9 @@ fn play_with_ai(
     profile: Option<Profile>,
     ai: Option<FakeAi>,
 ) -> Outcome {
-    let mut game = Game { package: cfg.server.packages()[0], ..Default::default() };
+    // 示範中的技能 b 要選目標；沒有示範的腳本都不選
+    let targeted = if profile.is_some() { vec![1] } else { vec![] };
+    let mut game = Game { package: cfg.server.packages()[0], targeted, ..Default::default() };
     setup(&mut game);
     let game = Arc::new(Mutex::new(game));
     let clock = FakeClock::default();
@@ -322,9 +434,12 @@ fn play_with_ai(
     .with_ai(ai.map(|a| Box::new(a) as Box<dyn Ai>));
     let (reason, runs) = r.run();
     drop(r);
-    let taps = game.lock().unwrap().taps.clone();
+    let (taps, swipes, refreshes) = {
+        let g = game.lock().unwrap();
+        (g.taps.clone(), g.swipes, g.refreshes)
+    };
     let logs = logs.lock().unwrap().clone();
-    Outcome { reason, runs, taps, logs }
+    Outcome { reason, runs, taps, logs, swipes, refreshes }
 }
 
 fn cfg() -> RunConfig {
@@ -358,6 +473,91 @@ fn stops_without_tapping_when_out_of_ap() {
     let o = play(|g| g.ap_runs = 1, RunConfig { max_runs: 5, ..cfg() });
     assert_eq!((o.reason.clone(), o.runs), (StopReason::ApEmpty, 1));
     assert!(taps_in(&o, S::Stamina).is_empty());
+}
+
+/// 會用蘋果的設定，並檢查體力畫面上只點過金蘋果那一列。
+fn play_with_apples(gold_apples: u32, max_runs: u32, setup: impl FnOnce(&mut Game)) -> (Outcome, usize) {
+    let mut y = 0;
+    let o = play(
+        |g| {
+            g.ap_runs = 1;
+            setup(g);
+            y = g.apple_y;
+        },
+        RunConfig { gold_apples, max_runs, ..cfg() },
+    );
+    assert!(taps_in(&o, S::Stamina).iter().all(|&p| inside(p, apple_row(y))), "{:?}", o.taps);
+    let ok = Region { x: APPLE_OK.0, y: APPLE_OK.1, w: 180, h: 90 };
+    let used = taps_in(&o, S::AppleConfirm);
+    assert!(used.iter().all(|&p| inside(p, ok)), "{used:?}");
+    let used = used.len();
+    assert_eq!(o.logs.iter().filter(|l| l.starts_with("使用金蘋果（")).count(), used);
+    assert_eq!(o.logs.contains(&format!("共使用 {used} 顆金蘋果")), used > 0, "{:?}", o.logs);
+    (o, used)
+}
+
+#[test]
+fn eats_apples_up_to_the_limit() {
+    // 每顆蘋果一場：本來的 1 場加上 3 顆
+    let (o, used) = play_with_apples(3, 9, |g| g.apple_y = 700);
+    assert!(matches!(&o.reason, StopReason::NoApple(m) if m.contains("3 顆")), "{:?}", o.logs);
+    assert_eq!((o.runs, used), (4, 3), "{:?}", o.logs);
+    assert!(o.logs.contains(&"使用金蘋果（第 3 顆，最多 3 顆）".to_string()));
+    // 場數先到：不多吃
+    let (o, used) = play_with_apples(3, 2, |_| {});
+    assert_eq!((o.reason, o.runs, used), (StopReason::RunLimit, 2, 1));
+}
+
+#[test]
+fn continues_from_either_entrance_after_an_apple() {
+    // 從關卡列表進入；吃完可能回到原本的畫面，也可能直接到助戰
+    for after in [None, Some(S::Support)] {
+        let (o, used) = play_with_apples(2, 2, |g| (g.ap_runs, g.after_apple) = (0, after));
+        assert_eq!((o.reason, o.runs, used), (StopReason::RunLimit, 2, 2), "{:?}", o.logs);
+        let (o, used) = play_with_apples(1, 2, |g| g.after_apple = after);
+        assert_eq!((o.reason, o.runs, used), (StopReason::RunLimit, 2, 1), "{:?}", o.logs);
+    }
+}
+
+#[test]
+fn does_not_eat_when_unsure() {
+    let none = |o: &Outcome| taps_in(o, S::Stamina).is_empty();
+    // 預設不使用
+    let (o, used) = play_with_apples(0, 5, |_| {});
+    assert!(o.reason == StopReason::ApEmpty && used == 0 && none(&o));
+    // 用完時整列變暗
+    let (o, used) = play_with_apples(3, 5, |g| g.apples = 1);
+    assert!(matches!(&o.reason, StopReason::NoApple(m) if m.contains("用完")), "{:?}", o.logs);
+    assert_eq!((o.runs, used, taps_in(&o, S::Stamina).len()), (2, 1, 1));
+    // 確認視窗認不出來
+    let (o, used) = play_with_apples(3, 5, |g| g.odd_confirm = true);
+    assert!(matches!(o.reason, StopReason::OutOfSync(_)), "{:?}", o.logs);
+    assert_eq!((o.runs, used, taps_in(&o, S::Stamina).len()), (1, 0, 1));
+    // 吃完馬上又不足
+    let (o, used) = play_with_apples(3, 5, |g| g.apple_runs = 0);
+    assert!(matches!(&o.reason, StopReason::NoApple(m) if m.contains("還沒進入戰鬥")), "{:?}", o.logs);
+    assert_eq!((o.runs, used), (1, 1));
+    // 決定之後視窗沒有關閉：不再按
+    let (o, used) = play_with_apples(3, 5, |g| g.after_apple = Some(S::AppleConfirm));
+    assert!(matches!(o.reason, StopReason::OutOfSync(_)) && used == 1, "{:?}", o.logs);
+    // 試跑
+    let o = play(|g| g.ap_runs = 0, RunConfig { gold_apples: 3, dry_run: true, ..cfg() });
+    assert!(matches!(&o.reason, StopReason::NoApple(m) if m.contains("試跑")) && none(&o), "{:?}", o.logs);
+}
+
+#[test]
+fn never_presses_a_confirm_dialog_it_did_not_open() {
+    let o = play(|g| g.state = S::AppleConfirm, RunConfig { gold_apples: 3, ..cfg() });
+    assert!(matches!(o.reason, StopReason::Stuck(_)) && o.taps.is_empty() && o.swipes == 0, "{:?}", o.logs);
+}
+
+#[test]
+fn apples_are_refused_on_tw() {
+    let clock = FakeClock::default();
+    let dev = FakeDevice { game: Default::default(), clock: clock.clone(), tpl: Arc::new(Templates::load(Server::Tw)) };
+    let cfg = RunConfig { server: Server::Tw, gold_apples: 1, ..cfg() };
+    let r = Runner::new(Box::new(dev), Box::new(clock), cfg, None, Default::default(), Box::new(|_| {}));
+    assert!(matches!(r.err(), Some(StopReason::Config(m)) if m.contains("日版")));
 }
 
 #[test]
@@ -538,7 +738,7 @@ fn full_demo() -> Vec<(S, Point)> {
         // 第一波：技能 a、b 對 2 號，接寶具
         (Battle, loc::servant_skill(0)),
         (Battle, loc::servant_skill(1)),
-        (Skill, loc::skill_target(1)),
+        (Target, loc::skill_target(1)),
         (Battle, loc::ATTACK),
         (Cards, loc::np(0)),
         (Cards, loc::card(2)),
@@ -566,10 +766,30 @@ fn demo_cfg(p: &Profile) -> RunConfig {
     }
 }
 
+/// 助戰的從者與禮裝都要和示範相同。
+fn same_support(p: Profile) -> Profile {
+    Profile { same_servant: true, same_craft_essence: true, ..p }
+}
+
+#[test]
+fn any_support_will_do_by_default() {
+    let mut p = demonstrate(full_demo(), |_| {}).map_err(|e| e.message()).unwrap().profile;
+    assert_eq!((p.same_servant, p.same_craft_essence, p.same_party), (false, false, true));
+    p.support.as_mut().unwrap().class_tab = Some((300, 250));
+    // 示範的那位一直沒有出現
+    let o = play_with(|g| g.support_after = 999, demo_cfg(&p), Some(p));
+    assert_eq!((o.reason.clone(), o.runs), (StopReason::RunLimit, 1), "{:?}", o.logs);
+    assert_eq!((o.swipes, o.refreshes), (0, 0));
+    let picked = taps_in(&o, S::Support);
+    assert_eq!(picked[0], Point { x: 300, y: 250 }, "先切到示範時的職階");
+    assert!((SUPPORT_ROWS[0]..SUPPORT_ROWS[1]).contains(&picked[1].y) && picked.len() == 2, "{picked:?}");
+    assert!(o.logs.iter().any(|l| l.contains("列表第一位")) && !o.logs.iter().any(|l| l.contains("相同")), "{:?}", o.logs);
+}
+
 #[test]
 fn learns_a_demo_and_replays_it() {
     let demo = demonstrate(full_demo(), |_| {}).map_err(|e| e.message()).unwrap();
-    let p = demo.profile;
+    let p = same_support(demo.profile);
     assert_eq!(p.script, "ab24,#,fn15,#,0");
     assert_eq!(demo.warnings, Vec::<String>::new());
     assert!(p.quest.is_some() && p.support.is_some() && p.party.len() == 6);
@@ -592,16 +812,32 @@ fn learns_a_demo_and_replays_it() {
 }
 
 #[test]
+fn repeated_taps_in_a_demo_are_skipped_but_kept_in_the_outline() {
+    let mut plan = full_demo();
+    // 第一波：技能 a 多點兩下，動畫中就先點了一次技能 b
+    plan.insert(4, (S::Battle, loc::servant_skill(0)));
+    plan.insert(5, (S::Battle, loc::servant_skill(0)));
+    plan.insert(6, (S::Skill, loc::servant_skill(1)));
+    let demo = demonstrate(plan, |_| {}).map_err(|e| e.message()).unwrap();
+    let mut p = demo.profile;
+    assert_eq!(p.script, "ab24,#,fn15,#,0");
+    assert_eq!(p.lesson.skipped.len(), 3);
+    assert!(demo.warnings.iter().any(|w| w.contains("重複點")), "{:?}", demo.warnings);
+    p.lesson.skipped.clear();
+    assert_eq!(p.lesson.script().to_string(), "aaabb24,#,fn15,#,0");
+}
+
+#[test]
 fn replay_stops_before_start_when_party_differs() {
     let p = demonstrate(full_demo(), |_| {}).map_err(|e| e.message()).unwrap().profile;
     let o = play_with(|g| g.party_seed = 700, demo_cfg(&p), Some(p));
-    assert_eq!(o.reason, StopReason::WrongParty);
+    assert_eq!(o.reason, StopReason::WrongParty(vec![0, 1, 2, 3, 4, 5]));
     assert!(taps_in(&o, S::Party).is_empty());
 }
 
 #[test]
 fn replay_never_picks_another_support_or_quest() {
-    let p = demonstrate(full_demo(), |_| {}).map_err(|e| e.message()).unwrap().profile;
+    let p = same_support(demonstrate(full_demo(), |_| {}).map_err(|e| e.message()).unwrap().profile);
     let o = play_with(|g| g.support_after = 999, demo_cfg(&p), Some(p.clone()));
     assert_eq!(o.reason, StopReason::SupportNotFound, "{:?}", o.logs);
     assert!(taps_in(&o, S::Support).iter().all(|q| q.y < 340));
@@ -630,7 +866,7 @@ fn demo_must_start_from_the_quest_list_and_win() {
 
 #[test]
 fn narration_becomes_rules_that_change_the_replay() {
-    let say = |start: f32, text: &str| Spoken { start, end: start + 1.0, text: text.into() };
+    let say = |start: f32, text: &str| Spoken { start, end: start + 1.0, text: text.into(), edited: false };
     let demo = demonstrate_aloud(full_demo(), vec![say(0.2, "禮裝不重要"), say(3.0, "剛剛那個按錯了")], |_| {})
         .map_err(|e| e.message())
         .unwrap();
@@ -661,8 +897,58 @@ fn narration_becomes_rules_that_change_the_replay() {
 
 fn watched(when: When) -> Profile {
     let mut p = demonstrate(full_demo(), |_| {}).map_err(|e| e.message()).unwrap().profile;
-    p.watch = vec![Watch { wave: 3, turn: 1, when, instruction: "寶具沒滿就再開一次技能".into(), said: 0 }];
+    p.watch = vec![Watch { wave: 3, turn: 1, when, instruction: "寶具沒滿就再開一次技能".into(), said: Some(0) }];
     p
+}
+
+/// 第 1、2 波湊三張 Buster，第 3 波湊不到就三色。
+fn with_combos(p: Profile) -> Profile {
+    let set = |wave, combo: &str| TurnCards { wave, turn: 0, combo: Combo::try_from(combo.to_string()).unwrap() };
+    let mut p = p;
+    p.lesson.cards = vec![set(0, "BBB"), set(1, "BBB"), set(2, "BBB>BAQ")];
+    p.script = p.lesson.script().to_string();
+    p
+}
+
+/// 選卡階段點到的東西：`c0`–`c4` 指令卡、`n0`–`n2` 寶具。
+fn card_taps(o: &Outcome) -> Vec<String> {
+    let name = |q: Point| {
+        let card = (0..5).find(|&i| near(q, loc::card(i))).map(|i| format!("c{i}"));
+        card.or_else(|| (0..3).find(|&i| near(q, loc::np(i))).map(|i| format!("n{i}")))
+    };
+    taps_in(o, S::Cards).into_iter().filter_map(name).collect()
+}
+
+#[test]
+fn replay_picks_cards_for_the_combo() {
+    // 手牌固定是 克制的 Quick、Arts、Buster、Arts、Buster
+    let p = with_combos(demonstrate(full_demo(), |_| {}).map_err(|e| e.message()).unwrap().profile);
+    assert_eq!(p.script, "ab24[BBB],#,fn15[BBB],#,0[BBB>BAQ]");
+    let o = play_with(|_| {}, demo_cfg(&p), Some(p.clone()));
+    assert_eq!((o.reason.clone(), o.runs), (StopReason::RunLimit, 1), "{:?}", o.logs);
+    assert_eq!(card_taps(&o), ["n0", "c2", "c4", "c2", "n1", "c4", "c2", "c1", "c0"]);
+    let logged = |s: &str| o.logs.iter().filter(|l| l.as_str() == s).count();
+    assert_eq!((logged("湊三張 Buster"), logged("湊三色")), (2, 1), "{:?}", o.logs);
+
+    // 寶具按不動時，用剩下的卡依原本順序補
+    let o = play_with(|g| g.np_ready = false, demo_cfg(&p), Some(p));
+    assert_eq!((o.reason.clone(), o.runs), (StopReason::RunLimit, 1), "{:?}", o.logs);
+    assert_eq!(card_taps(&o)[..4], ["n0", "c2", "c4", "c0"]);
+}
+
+#[test]
+fn ai_change_keeps_the_card_combo() {
+    let play = |turn: &str| {
+        let p = with_combos(watched(When::BeforeAttack));
+        let reply = format!(r#"{{"reason":"r","decision":"change","turn":"{turn}"}}"#);
+        let ai = FakeAi::new(&[Ok(&reply)]);
+        let o = play_with_ai(|_| {}, demo_cfg(&p), Some(p), Some(ai.clone()));
+        assert_eq!((o.reason.clone(), o.runs), (StopReason::RunLimit, 1), "{:?}", o.logs);
+        assert!(ai.asked.lock().unwrap()[0].0.contains("0[BBB>BAQ]"));
+        card_taps(&o)[6..].to_vec()
+    };
+    assert_eq!(play("g6"), ["n2", "c2", "c4"]);
+    assert_eq!(play("g6[AAA]"), ["n2", "c1", "c3"]);
 }
 
 #[test]
@@ -690,4 +976,148 @@ fn stops_in_battle_when_ai_says_stop_or_fails() {
     assert!([stop, fail].iter().all(|o| o.taps.last().unwrap().0 == S::Cards));
     let missing = run(None);
     assert!(matches!(missing.reason, StopReason::Config(_)) && missing.taps.is_empty());
+}
+
+// ---- 選目標視窗與角色狀態視窗 ----
+
+fn skill_taps(o: &Outcome, i: usize) -> usize {
+    taps_in(o, S::Battle).into_iter().filter(|q| near(*q, loc::servant_skill(i))).count()
+}
+
+fn has_log(o: &Outcome, s: &str) -> bool {
+    o.logs.iter().any(|l| l.contains(s))
+}
+
+fn on_portrait(o: &Outcome) -> bool {
+    taps_in(o, S::Battle).iter().any(|q| (0..3).any(|i| near(*q, loc::skill_target(i))))
+}
+
+#[test]
+fn unneeded_targets_are_skipped() {
+    // 只有 b 會出現選目標視窗；a、c 的目標是多餘的
+    let o = play(|g| g.targeted = vec![1], RunConfig { script: "a3b2,#,c14,#,56".into(), ..cfg() });
+    assert_eq!((o.reason.clone(), o.runs), (StopReason::RunLimit, 1), "{:?}", o.logs);
+    assert!(!on_portrait(&o) && taps_in(&o, S::Status).is_empty() && taps_in(&o, S::Skill).iter().all(|p| near(*p, loc::CLOSE_EXTRA)));
+    assert_eq!(o.logs.iter().filter(|l| l.contains("略過目標")).count(), 2, "{:?}", o.logs);
+    assert_eq!([0, 1, 2].map(|i| skill_taps(&o, i)), [1; 3]);
+    let chosen = taps_in(&o, S::Target);
+    assert!(chosen.len() == 1 && near(chosen[0], loc::skill_target(1)), "{chosen:?}");
+}
+
+#[test]
+fn stops_when_the_script_lacks_a_needed_target() {
+    let o = play(|g| g.targeted = vec![1], cfg());
+    assert!(matches!(&o.reason, StopReason::Config(m) if m.contains("從者 1 技能 2") && m.contains("補上目標")), "{:?}", o.logs);
+    assert!(taps_in(&o, S::Target).is_empty() && !on_portrait(&o));
+}
+
+#[test]
+fn never_touches_a_target_dialog_it_did_not_open() {
+    let o = play(|g| g.state = S::Target, cfg());
+    assert!(matches!(&o.reason, StopReason::Stuck(m) if m.contains("選擇技能目標")), "{:?}", o.logs);
+    assert!(o.taps.is_empty());
+}
+
+/// 任何一次拍到戰鬥指令畫面時都可能冒出狀態視窗，包含回合開始、技能後與攻擊前。
+#[test]
+fn closes_the_status_window_and_carries_on() {
+    // 從倒數第二波開始，兩個回合都有技能
+    let run = |at| {
+        let cfg = RunConfig { script: "ab4,#,c5".into(), ..cfg() };
+        play(|g| (g.state, g.wave, g.status_at) = (S::Battle, 1, at), cfg)
+    };
+    let normal = run(None);
+    let battle = |o: &Outcome| -> Vec<Point> {
+        taps_in(o, S::Battle).into_iter().filter(|p| !near(*p, loc::CLOSE_EXTRA)).collect()
+    };
+    let mut seen = 0;
+    for at in 0.. {
+        let o = run(Some(at));
+        assert_eq!((o.reason.clone(), o.runs), (StopReason::RunLimit, 1), "{at}: {:?}", o.logs);
+        assert_eq!((battle(&o), taps_in(&o, S::Cards)), (battle(&normal), taps_in(&normal, S::Cards)), "{at}");
+        let closed = taps_in(&o, S::Status);
+        if closed.is_empty() {
+            break;
+        }
+        assert!(closed.len() == 1 && near(closed[0], STATUS_X), "{at}: {closed:?}");
+        assert!(has_log(&o, "關閉角色狀態視窗"));
+        seen += 1;
+    }
+    // 兩個回合的開始與攻擊前，加上三個技能的施放前後
+    assert_eq!(seen, 10);
+}
+
+#[test]
+fn stops_when_the_status_window_stays_open() {
+    let o = play(|g| (g.status_at, g.status_stuck) = (Some(4), true), cfg());
+    assert!(matches!(&o.reason, StopReason::Stuck(m) if m.contains("角色狀態視窗")), "{:?}", o.logs);
+    let tried = taps_in(&o, S::Status);
+    assert!(tried.len() == 3 && tried.iter().all(|p| near(*p, STATUS_X)), "{tried:?}");
+}
+
+/// 依序給 `Learner` 看畫面；每一格是「這張畫面，以及看著它時的點擊」，最後補上攻擊與出卡。
+fn learned(seen: &[(S, &[Point])]) -> String {
+    let game = Arc::new(Mutex::new(Game::default()));
+    let mut dev = FakeDevice { game: game.clone(), clock: FakeClock::default(), tpl: Arc::new(Templates::load(Server::Jp)) };
+    let mut l = learn::Learner::new(Server::Jp);
+    let mut before = vec![];
+    let cards = [loc::card(0), loc::card(1), loc::card(2)];
+    let all = [&[(S::Party, &[] as &[Point])], seen, &[(S::Battle, &[loc::ATTACK]), (S::Cards, &cards), (S::Animation, &[])]];
+    for &(state, taps) in all.concat().iter() {
+        game.lock().unwrap().state = state;
+        let frame = vision::Frame::new(&dev.screenshot().unwrap()).unwrap();
+        l.step(before, frame).map_err(|e| e.message()).unwrap();
+        before = taps.iter().map(|&p| (0.0, p)).collect();
+    }
+    l.finish().0.script
+}
+
+#[test]
+fn a_target_is_learned_only_from_the_dialog() {
+    use S::*;
+    let (a, b) = (loc::servant_skill(0), loc::servant_skill(1));
+    let t = loc::skill_target;
+    // 動畫中亂點
+    assert_eq!(learned(&[(Battle, &[a]), (Skill, &[]), (Skill, &[t(2)]), (Skill, &[t(1)])]), "a");
+    // 看到視窗才算，之後的亂點不改變目標
+    assert_eq!(learned(&[(Battle, &[b]), (Battle, &[]), (Target, &[t(1)]), (Skill, &[t(2)])]), "b2");
+    // 手快：還沒拍到視窗就點了
+    assert_eq!(learned(&[(Battle, &[b, t(1)]), (Skill, &[])]), "b2");
+    assert_eq!(learned(&[(Battle, &[b]), (Skill, &[t(1)]), (Skill, &[])]), "b2");
+    // 未確認的點擊之後又在視窗上點了一次
+    assert_eq!(learned(&[(Battle, &[b, t(0)]), (Target, &[t(2)]), (Skill, &[])]), "b3");
+    // 取消選目標；視窗上其他位置的點擊不算
+    assert_eq!(learned(&[(Battle, &[b]), (Target, &[loc::TARGET_CLOSE])]), "0");
+    assert_eq!(learned(&[(Battle, &[b]), (Target, &[a, loc::ATTACK, loc::enemy(0)]), (Target, &[t(0)])]), "b1");
+}
+
+#[test]
+fn taps_on_the_status_window_are_not_learned() {
+    use S::*;
+    let a = loc::servant_skill(0);
+    let all = [loc::servant_skill(3), loc::enemy(1), loc::skill_target(0), loc::ATTACK];
+    // 切換分頁時可能有一瞬間認不出來
+    assert_eq!(learned(&[(Battle, &[a]), (Status, &all), (Unknown, &all), (Status, &[STATUS_X])]), "a");
+    // 點 ✕ 之後馬上放技能
+    assert_eq!(learned(&[(Battle, &[]), (Status, &[STATUS_X, a]), (Skill, &[])]), "a");
+}
+
+#[test]
+fn a_messy_demo_replays_cleanly() {
+    let mut plan = full_demo();
+    // 技能 a 的動畫中亂點，再點開頭像看狀態；技能 b 先取消一次
+    plan.splice(4..4, [
+        (S::Skill, loc::CLOSE_EXTRA),
+        (S::Skill, loc::skill_target(2)),
+        (S::Battle, loc::skill_target(0)),
+        (S::Status, loc::servant_skill(4)),
+        (S::Status, STATUS_X),
+        (S::Battle, loc::servant_skill(1)),
+        (S::Target, loc::TARGET_CLOSE),
+    ]);
+    let p = demonstrate(plan, |_| {}).map_err(|e| e.message()).unwrap().profile;
+    assert_eq!(p.script, "ab24,#,fn15,#,0");
+    let o = play_with(|_| {}, demo_cfg(&p), Some(p));
+    assert_eq!((o.reason.clone(), o.runs), (StopReason::RunLimit, 1), "{:?}", o.logs);
+    assert!(!has_log(&o, "略過目標") && !has_log(&o, "角色狀態"), "{:?}", o.logs);
 }

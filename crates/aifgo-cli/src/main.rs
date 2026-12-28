@@ -81,6 +81,9 @@ enum Cmd {
         /// 停在隊伍確認畫面，不出發也不消耗體力
         #[arg(long)]
         dry_run: bool,
+        /// 體力不足時最多使用幾顆金蘋果（目前只支援日版）；預設不使用
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=99))]
+        gold_apples: u32,
         #[command(flatten)]
         ai: AiArgs,
         /// 自動選第一位助戰；不加則由你手動選
@@ -133,21 +136,24 @@ fn parse_provider(s: &str) -> Result<Provider, String> {
     }
 }
 
-fn print_rules(r: &Rules, lesson: &Lesson) {
+fn print_rules(r: &Rules, lesson: &Lesson, script: &str) {
     println!("AI 的理解：{}", r.summary);
     for k in &r.skip_steps {
         println!("  略過：{}（你說「{}」）", lesson.steps[k.step].text, lesson.spoken[k.said].text);
     }
     let same = |b| if b { "要相同" } else { "不限" };
-    println!("  助戰從者{}、禮裝{}、隊伍{}", same(r.same_servant), same(r.same_craft_essence), same(r.same_party));
+    println!("  助戰從者{}、助戰禮裝{}、隊伍（不含助戰）{}", same(r.same_servant), same(r.same_craft_essence), same(r.same_party));
+    let n = |v: usize, unit: &str| if v == 0 { format!("每{unit}") } else { format!("第 {v} {unit}") };
+    for c in &r.cards {
+        println!("  指令卡（{}{}）：湊 {}（你說「{}」）", n(c.wave, "波"), n(c.turn, "回合"), c.combo, lesson.spoken[c.said].text);
+    }
     for w in &r.watch {
-        let n = |v: usize, unit: &str| if v == 0 { format!("每{unit}") } else { format!("第 {v} {unit}") };
-        println!("  注意（{}{}，{:?}）：{}（你說「{}」）", n(w.wave, "波"), n(w.turn, "回合"), w.when, w.instruction, lesson.spoken[w.said].text);
+        println!("  注意（{}{}，{:?}）：{}（你說「{}」）", n(w.wave, "波"), n(w.turn, "回合"), w.when, w.instruction, w.said.map_or("", |s| &lesson.spoken[s].text));
     }
     for u in &r.unclear {
         println!("  無法處理：{u}");
     }
-    println!("  腳本：{}", r.script(lesson));
+    println!("  腳本：{script}");
 }
 
 fn parse_server(s: &str) -> Result<Server, String> {
@@ -249,16 +255,17 @@ fn main() -> Result<()> {
             let mut p = Profile::load(&path).map_err(anyhow::Error::msg)?;
             if discard {
                 p.apply(&Rules::default());
+                p.script = p.lesson.script().to_string();
                 p.save(&path).map_err(anyhow::Error::msg)?;
-                println!("已改為完全照操作重播");
+                println!("已改為照操作重播，不使用口說");
                 return Ok(());
             }
             println!("{}\n", p.lesson.timeline());
             let mut ai = aifgo_ai::connect(ai.required()?).map_err(anyhow::Error::msg)?;
             let rules = p.lesson.interpret(ai.as_mut()).map_err(anyhow::Error::msg)?;
-            print_rules(&rules, &p.lesson);
+            p.apply(&rules);
+            print_rules(&rules, &p.lesson, &p.script);
             if apply {
-                p.apply(&rules);
                 p.save(&path).map_err(anyhow::Error::msg)?;
                 println!("已套用並存檔");
             }
@@ -268,7 +275,7 @@ fn main() -> Result<()> {
                 println!("{m}");
             }
         }
-        Cmd::Run { runs, script, colors, profile, dry_run, ai, first_support, skip_story, save_last, record } => {
+        Cmd::Run { runs, script, colors, profile, dry_run, gold_apples, ai, first_support, skip_story, save_last, record } => {
             let profile = profile.map(|p| Profile::load(&p)).transpose().map_err(anyhow::Error::msg)?;
             let ai = ai.config()?.map(aifgo_ai::connect).transpose().map_err(anyhow::Error::msg)?;
             let mut dev = connect()?;
@@ -286,6 +293,7 @@ fn main() -> Result<()> {
                 },
                 skip_story,
                 dry_run,
+                gold_apples,
                 ..Default::default()
             };
             let cancel = Arc::new(AtomicBool::new(false));

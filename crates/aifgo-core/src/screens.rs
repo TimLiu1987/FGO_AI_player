@@ -18,6 +18,10 @@ pub enum Screen {
     Withdraw,
     InventoryFull,
     Retry,
+    /// 技能的選目標視窗。背後的 Attack 仍看得到。
+    SelectTarget,
+    /// 點到從者頭像時打開的角色狀態視窗。
+    ServantStatus,
     Battle,
     Menu,
     Bond,
@@ -32,6 +36,8 @@ pub enum Screen {
     InterludeEnd,
     StorySkip,
     FriendRequest,
+    /// 一般確認視窗。背後的畫面仍可能露出來，不可當成那個畫面操作。
+    Confirm,
     Bond10,
     CeDetails,
     RankUp,
@@ -44,6 +50,8 @@ impl Screen {
             Screen::Withdraw => "戰鬥敗北",
             Screen::InventoryFull => "持有數已滿",
             Screen::Retry => "連線重試",
+            Screen::SelectTarget => "選擇技能目標",
+            Screen::ServantStatus => "角色狀態",
             Screen::Battle => "戰鬥中（可行動）",
             Screen::Menu => "關卡列表",
             Screen::Bond => "羈絆結算",
@@ -57,6 +65,7 @@ impl Screen {
             Screen::InterludeEnd => "幕間結束",
             Screen::StorySkip => "劇情",
             Screen::FriendRequest => "好友申請",
+            Screen::Confirm => "確認視窗",
             Screen::Bond10 => "羈絆禮裝",
             Screen::CeDetails => "禮裝詳細",
             Screen::RankUp => "強化完成",
@@ -75,6 +84,7 @@ const RULES: &[(Screen, Tpl, Region, f32)] = &[
     (Screen::OutOfPods, Tpl::Close, loc::OUT_OF_PODS, MIN_SCORE),
     (Screen::InterludeEnd, Tpl::Close, loc::INTERLUDE_END, MIN_SCORE),
     (Screen::FriendRequest, Tpl::FriendRequest, loc::FRIEND_REQUEST, MIN_SCORE),
+    (Screen::Confirm, Tpl::Confirm, loc::CONFIRM, MIN_SCORE),
     (Screen::Menu, Tpl::Menu, loc::MENU, MIN_SCORE),
     (Screen::Bond, Tpl::Bond, loc::BOND, MIN_SCORE),
     (Screen::Result, Tpl::Result, loc::RESULT, MIN_SCORE),
@@ -90,17 +100,33 @@ const RULES: &[(Screen, Tpl, Region, f32)] = &[
     (Screen::RankUp, Tpl::RankUp, loc::RANK_UP, MIN_SCORE),
 ];
 
-pub fn detect(frame: &Frame, t: &Templates) -> Option<(Screen, Match)> {
-    RULES
-        .iter()
-        .find_map(|&(s, tpl, r, min)| frame.find(t.get(tpl), r, min).map(|m| (s, m)))
+/// 蓋在戰鬥指令畫面上的視窗。
+fn dialog(frame: &Frame, t: &Templates) -> Option<(Screen, Match)> {
+    let d = t.dialogs.as_ref()?;
+    let target = d.select_target(frame).map(|m| (Screen::SelectTarget, m));
+    target.or_else(|| d.servant_status(frame).map(|m| (Screen::ServantStatus, m)))
 }
 
+pub fn detect(frame: &Frame, t: &Templates) -> Option<(Screen, Match)> {
+    RULES.iter().find_map(|&(s, tpl, r, min)| {
+        let over = if s == Screen::Battle { dialog(frame, t) } else { None };
+        over.or_else(|| frame.find(t.get(tpl), r, min).map(|m| (s, m)))
+    })
+}
+
+/// 被視窗蓋住的戰鬥指令畫面不算 `Battle`。
 pub fn is_screen(frame: &Frame, t: &Templates, screen: Screen) -> bool {
-    RULES
-        .iter()
-        .filter(|r| r.0 == screen)
-        .any(|&(_, tpl, r, min)| frame.find(t.get(tpl), r, min).is_some())
+    let over = || dialog(frame, t).map(|d| d.0);
+    match screen {
+        Screen::SelectTarget | Screen::ServantStatus => over() == Some(screen),
+        _ => {
+            RULES
+                .iter()
+                .filter(|r| r.0 == screen)
+                .any(|&(_, tpl, r, min)| frame.find(t.get(tpl), r, min).is_some())
+                && (screen != Screen::Battle || over().is_none())
+        }
+    }
 }
 
 /// 每個樣板的最佳分數，供校正與除錯。

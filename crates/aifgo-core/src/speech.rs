@@ -71,7 +71,7 @@ impl Listener {
                 let msg = match serde_json::from_str(&line) {
                     Ok(Line::Ready) => Msg::Ready(clock.now()),
                     Ok(Line::Status { message }) => Msg::Status(message),
-                    Ok(Line::Text { start, end, text }) => Msg::Text(Spoken { start, end, text }),
+                    Ok(Line::Text { start, end, text }) => Msg::Text(Spoken { start, end, text, edited: false }),
                     Ok(Line::Error { message }) => Msg::Error(message),
                     Err(_) => continue,
                 };

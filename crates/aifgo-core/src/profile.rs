@@ -4,16 +4,23 @@ use std::io::Cursor;
 use std::path::Path;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use image::{GrayImage, ImageFormat};
+use image::{imageops, GrayImage, ImageFormat};
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::lesson::{Lesson, Rules, Watch};
+use crate::lesson::{Lesson, Rules, Spoken, TurnCards, Watch};
 use crate::locations as loc;
+use crate::script::Script;
 use crate::templates::{Server, Templates, Tpl};
 use crate::vision::{match_best, Frame, Match};
 
 const TITLE_MIN: f32 = 0.87;
 const FACE_MIN: f32 = 0.8;
+/// 同一位從者在隊伍畫面的頭像，是助戰列表的幾倍大（實機量測）。
+const PARTY_SCALE: f32 = 1.31;
+/// 助戰格的分數至少要多高；和最高分差距小於 LEAD 的格子都可能是助戰。
+/// 實測：正確的一格 0.98，其他格最高 0.40。
+const SUPPORT_SLOT_MIN: f32 = 0.8;
+const SUPPORT_SLOT_LEAD: f32 = 0.25;
 /// 助戰與隊伍成員允許的位移（腳本座標）。
 const SLACK: i32 = 12;
 
@@ -77,6 +84,21 @@ pub struct Profile {
     pub reviewed: bool,
 }
 
+/// 使用者編輯過的教學大綱。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Outline {
+    /// `edited` 由 [`Profile::edit`] 比對舊內容決定，這裡填的值不採用。
+    pub spoken: Vec<Spoken>,
+    pub skipped: Vec<usize>,
+    pub cards: Vec<TurnCards>,
+    pub same_servant: bool,
+    pub same_craft_essence: bool,
+    pub same_party: bool,
+    pub watch: Vec<Watch>,
+    /// 使用者確認照這份大綱刷，不用 AI 整理。
+    pub confirmed: bool,
+}
+
 fn yes() -> bool {
     true
 }
@@ -89,12 +111,85 @@ impl Profile {
 
     /// 套用使用者確認過的規則。
     pub fn apply(&mut self, r: &Rules) {
-        self.script = r.script(&self.lesson).to_string();
+        let skips = r.skip_steps.iter().map(|k| k.step).filter(|&i| self.lesson.can_skip(i));
+        let skipped = self.lesson.skipped.iter().copied().chain(skips).collect();
+        self.set_plan(skipped, self.lesson.cards_with(&r.cards));
         self.same_servant = r.same_servant;
         self.same_craft_essence = r.same_craft_essence;
         self.same_party = r.same_party;
         self.watch = r.watch.clone();
         self.reviewed = true;
+    }
+
+    /// 套用使用者編輯的大綱。內容有誤時回傳錯誤，不做任何改變。
+    pub fn edit(&mut self, o: Outline) -> Result<(), String> {
+        if let Some(i) = o.skipped.iter().find(|&&i| !self.lesson.can_skip(i)) {
+            return Err(match self.lesson.steps.get(*i) {
+                Some(s) => format!("「{}」不能略過", s.text),
+                None => format!("沒有編號 {i} 的操作"),
+            });
+        }
+        let turns = self.lesson.turns();
+        for (i, c) in o.cards.iter().enumerate() {
+            let name = format!("第 {} 波第 {} 回合", c.wave + 1, c.turn + 1);
+            if !turns.contains(&(c.wave, c.turn)) {
+                return Err(format!("示範中沒有{name}，不能指定指令卡"));
+            }
+            if o.cards[..i].iter().any(|d| (d.wave, d.turn) == (c.wave, c.turn)) {
+                return Err(format!("{name}的指令卡重複指定"));
+            }
+        }
+        let mut watch = o.watch;
+        for w in &mut watch {
+            w.instruction = w.instruction.trim().into();
+            if w.instruction.is_empty() {
+                return Err("注意事項不可空白".into());
+            }
+            // 編輯只能保留原有的依據
+            w.said = w.said.filter(|&s| self.watch.iter().any(|old| old.said == Some(s)));
+        }
+        let old = &self.lesson.spoken;
+        let same = |a: &Spoken, b: &Spoken| (a.start, a.end, a.text.trim()) == (b.start, b.end, b.text.trim());
+        let mut spoken = o.spoken;
+        spoken.retain_mut(|s| {
+            s.text = s.text.trim().into();
+            // 找不到相同的舊句子，就是改過或新增的
+            s.edited = old.iter().find(|b| same(s, b)).is_none_or(|b| b.edited);
+            !s.text.is_empty()
+        });
+        spoken.sort_by(|a, b| a.start.total_cmp(&b.start));
+        let changed = spoken.len() != old.len() || !spoken.iter().zip(old).all(|(a, b)| same(a, b));
+        if changed {
+            // 口說編號可能變了，舊規則也可能是依錯字整理的
+            watch.iter_mut().for_each(|w| w.said = None);
+            self.reviewed = false;
+        }
+        self.reviewed |= o.confirmed;
+        self.lesson.spoken = spoken;
+        self.set_plan(o.skipped, o.cards);
+        self.same_servant = o.same_servant;
+        self.same_craft_essence = o.same_craft_essence;
+        self.same_party = o.same_party;
+        self.watch = watch;
+        Ok(())
+    }
+
+    /// 略過的步驟或指令卡組合真的改變時才重新產生腳本，否則保留使用者手改的腳本。
+    fn set_plan(&mut self, mut skipped: Vec<usize>, mut cards: Vec<TurnCards>) {
+        skipped.sort_unstable();
+        skipped.dedup();
+        cards.retain(|c| !c.combo.is_empty());
+        cards.sort_by_key(|c| (c.wave, c.turn));
+        if skipped != self.lesson.skipped || cards != self.lesson.cards {
+            self.lesson.skipped = skipped;
+            self.lesson.cards = cards;
+            self.script = self.lesson.script().to_string();
+        }
+    }
+
+    /// 腳本和大綱產生的不同，代表使用者手動改過。
+    pub fn script_edited(&self) -> bool {
+        Script::parse(&self.script).ok() != Some(self.lesson.script())
     }
 
     /// 目前畫面上符合示範的助戰。
@@ -130,18 +225,40 @@ impl Profile {
         frame.find(&self.quest.as_ref()?.0, area, TITLE_MIN)
     }
 
-    /// 隊伍與示範相同。助戰那一格可能因對方設定而不同，所以容許一格不符。
-    pub fn party_matches(&self, frame: &Frame) -> bool {
-        if !self.same_party || self.party.is_empty() {
-            return true;
+    /// 示範的隊伍中，每一格像助戰的程度。
+    pub fn support_slot_scores(&self) -> Vec<f32> {
+        let Some(pick) = &self.support else { return vec![] };
+        let list = &pick.servant.0;
+        let scaled = |v: u32| (v as f32 * PARTY_SCALE).round() as u32;
+        let list = imageops::resize(list, scaled(list.width()), scaled(list.height()), imageops::FilterType::Triangle);
+        // 只取兩張圖都有的臉部，避開上方的職階文字
+        let face = |t: &Thumb| imageops::crop_imm(&t.0, 5, 15, 90, 55).to_image();
+        self.party.iter().map(|t| match_best(&list, &face(t)).map_or(0.0, |m| m.0)).collect()
+    }
+
+    /// 示範的隊伍中可能是助戰的格子。自己也帶同一位從者時會有多格；完全認不出來時是全部。
+    pub fn support_slots(&self) -> Vec<usize> {
+        let scores = self.support_slot_scores();
+        let best = scores.iter().copied().fold(0.0, f32::max);
+        if best < SUPPORT_SLOT_MIN {
+            return (0..self.party.len()).collect();
         }
-        let same = self
-            .party
-            .iter()
-            .enumerate()
-            .filter(|(i, t)| similar(frame, t, loc::party_member(*i)))
-            .count();
-        same + 1 >= self.party.len()
+        (0..scores.len()).filter(|&i| best - scores[i] < SUPPORT_SLOT_LEAD).collect()
+    }
+
+    /// 隊伍中和示範不同、必須停下的位置（從 0 起算）；空的代表可以出發。
+    /// 助戰只有一位，所以可能是助戰的格子中容許一格不符，其餘都要相符。
+    pub fn party_mismatch(&self, frame: &Frame) -> Vec<usize> {
+        if !self.same_party {
+            return vec![];
+        }
+        let differs = |i: &usize| !similar(frame, &self.party[*i], loc::party_member(*i));
+        let mut wrong: Vec<usize> = (0..self.party.len()).filter(differs).collect();
+        let support = self.support_slots();
+        if wrong.iter().filter(|i| support.contains(i)).count() <= 1 {
+            wrong.retain(|i| !support.contains(i));
+        }
+        wrong
     }
 }
 
@@ -161,4 +278,213 @@ fn similar(frame: &Frame, t: &Thumb, r: crate::geom::Region) -> bool {
 /// 助戰列表中每一列的「編成確認」按鈕。
 pub fn support_rows(frame: &Frame, t: &Templates) -> Vec<Match> {
     frame.find_rows(t.get(Tpl::SupportRow), loc::SUPPORT_ROWS, 0.8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cards::Combo;
+    use crate::lesson::{CardRule, Item, Skip, Step, When};
+    use crate::script::Action;
+
+    fn said(start: f32, text: &str) -> Spoken {
+        Spoken { start, end: start + 1.0, text: text.into(), edited: false }
+    }
+
+    fn note(instruction: &str, said: Option<usize>) -> Watch {
+        Watch { wave: 0, turn: 0, when: When::BeforeSkills, instruction: instruction.into(), said }
+    }
+
+    /// 已確認的打法：進場、技能 a、b、c。
+    fn profile() -> Profile {
+        let mut steps = vec![Step { at: 1.0, turn: None, item: None, text: "記住關卡".into() }];
+        for skill in 0..3 {
+            let item = Some(Item::Action(Action::Servant { skill, target: None }));
+            steps.push(Step { at: 10.0 + skill as f32, turn: Some((0, 0)), item, text: format!("技能 {skill}") });
+        }
+        let lesson = Lesson { steps, spoken: vec![said(10.0, "開三季"), said(12.0, "紅顏膜")], ..Default::default() };
+        Profile {
+            server: Server::Jp,
+            script: lesson.script().to_string(),
+            color_order: "BAQ".into(),
+            quest: None,
+            support: None,
+            party: vec![],
+            same_servant: true,
+            same_craft_essence: true,
+            same_party: true,
+            watch: vec![note("看寶具", Some(1))],
+            lesson,
+            reviewed: true,
+        }
+    }
+
+    fn outline(p: &Profile) -> Outline {
+        Outline {
+            spoken: p.lesson.spoken.clone(),
+            skipped: p.lesson.skipped.clone(),
+            cards: p.lesson.cards.clone(),
+            same_servant: p.same_servant,
+            same_craft_essence: p.same_craft_essence,
+            same_party: p.same_party,
+            watch: p.watch.clone(),
+            confirmed: false,
+        }
+    }
+
+    #[test]
+    fn unchanged_outline_changes_nothing() {
+        let mut p = profile();
+        p.lesson.spoken[0].text = " 開三季 ".into();
+        p.script = "abc4".into();
+        let before = p.clone();
+        p.edit(outline(&p)).unwrap();
+        assert_eq!(p.lesson.spoken[0].text, "開三季");
+        p.lesson.spoken[0].text = " 開三季 ".into();
+        assert_eq!(p, before);
+        assert!(p.script_edited());
+    }
+
+    #[test]
+    fn corrected_words_need_review_again() {
+        let mut p = profile();
+        let mut o = outline(&p);
+        o.spoken[0].text = " 開三技 ".into();
+        o.spoken.push(said(5.0, "先說一句"));
+        o.spoken.push(said(6.0, "  "));
+        p.edit(o).unwrap();
+        let got: Vec<_> = p.lesson.spoken.iter().map(|s| (s.text.as_str(), s.edited)).collect();
+        assert_eq!(got, [("先說一句", true), ("開三技", true), ("紅顏膜", false)]);
+        assert!(p.needs_review());
+        assert_eq!(p.watch, [note("看寶具", None)]);
+
+        // 沒有再改口說：維持未確認，已改正的標記也保留；過時的依據不可帶回來
+        let mut o = outline(&p);
+        o.same_party = false;
+        o.spoken[1].edited = false;
+        o.watch[0].said = Some(1);
+        p.edit(o).unwrap();
+        assert!(p.needs_review() && !p.same_party && p.lesson.spoken[1].edited);
+        assert_eq!(p.watch[0].said, None);
+
+        p.edit(Outline { confirmed: true, ..outline(&p) }).unwrap();
+        assert!(p.reviewed);
+        // 改口說的同時確認
+        let mut o = Outline { confirmed: true, ..outline(&p) };
+        o.spoken.remove(0);
+        p.edit(o).unwrap();
+        assert!(p.reviewed && p.lesson.spoken.len() == 2);
+    }
+
+    #[test]
+    fn script_is_rebuilt_only_when_skips_change() {
+        let mut p = profile();
+        p.script = "abc4".into();
+        let mut o = outline(&p);
+        o.watch = vec![note(" 自己加的 ", None)];
+        p.edit(o).unwrap();
+        assert_eq!((p.script.as_str(), p.watch[0].instruction.as_str(), p.reviewed), ("abc4", "自己加的", true));
+
+        p.edit(Outline { skipped: vec![3, 1, 3], ..outline(&p) }).unwrap();
+        assert_eq!((p.script.as_str(), p.lesson.skipped.as_slice(), p.reviewed), ("b", &[1, 3][..], true));
+        assert!(!p.script_edited());
+
+        // AI 規則併入原有的略過；沒有新的略過時保留手改的腳本
+        let rules = |step| Rules { skip_steps: vec![Skip { step, said: 0 }], ..Default::default() };
+        p.script = "b4".into();
+        p.apply(&rules(1));
+        assert_eq!(p.script, "b4");
+        p.apply(&rules(0));
+        assert_eq!((p.script.as_str(), p.lesson.skipped.len()), ("b4", 2), "進場步驟不能略過");
+        p.apply(&rules(2));
+        assert_eq!((p.script.as_str(), p.lesson.skipped.as_slice()), ("0", &[1, 2, 3][..]));
+    }
+
+    fn combo(text: &str) -> Combo {
+        Combo::try_from(text.to_string()).unwrap()
+    }
+
+    fn cards(wave: usize, turn: usize, text: &str) -> TurnCards {
+        TurnCards { wave, turn, combo: combo(text) }
+    }
+
+    /// 兩波，第二波有兩回合；每回合一個技能。
+    fn longer() -> Profile {
+        let mut p = profile();
+        for (i, at) in [(1, 0), (1, 1)].into_iter().enumerate() {
+            let item = Some(Item::Action(Action::Servant { skill: 3 + i, target: None }));
+            p.lesson.steps.push(Step { at: 50.0 + i as f32, turn: Some(at), item, text: String::new() });
+        }
+        p.script = p.lesson.script().to_string();
+        p
+    }
+
+    #[test]
+    fn outline_sets_card_combos() {
+        let mut p = longer();
+        assert_eq!(p.script, "abc,#,d,e");
+        p.edit(Outline { cards: vec![cards(1, 1, "BBB>BAQ"), cards(1, 0, ""), cards(0, 0, "BBB")], ..outline(&p) }).unwrap();
+        assert_eq!(p.script, "abc[BBB],#,d,e[BBB>BAQ]");
+        assert_eq!(p.lesson.cards, [cards(0, 0, "BBB"), cards(1, 1, "BBB>BAQ")]);
+        assert!(p.reviewed);
+
+        // 沒有改變時保留手改的腳本
+        p.script = "abc4[AAA],#,d,e".into();
+        p.edit(outline(&p)).unwrap();
+        assert_eq!(p.script, "abc4[AAA],#,d,e");
+        assert!(p.script_edited());
+
+        let before = p.clone();
+        for bad in [vec![cards(2, 0, "BBB")], vec![cards(0, 1, "BBB")], vec![cards(0, 0, "BBB"), cards(0, 0, "AAA")]] {
+            assert!(p.edit(Outline { cards: bad, same_party: false, ..outline(&p) }).is_err());
+            assert_eq!(p, before);
+        }
+        p.edit(Outline { cards: vec![], ..outline(&p) }).unwrap();
+        assert_eq!(p.script, "abc,#,d,e");
+    }
+
+    #[test]
+    fn card_rules_cover_matching_turns_and_keep_the_rest() {
+        let rule = |wave, turn, text| CardRule { wave, turn, combo: combo(text), said: 0 };
+        let apply = |p: &mut Profile, cards| p.apply(&Rules { cards, ..Default::default() });
+        let mut p = longer();
+        p.edit(Outline { cards: vec![cards(0, 0, "QQQ")], ..outline(&p) }).unwrap();
+        apply(&mut p, vec![rule(2, 0, "BBB")]);
+        assert_eq!(p.script, "abc[QQQ],#,d[BBB],e[BBB]");
+        // 不論順序，指定得較明確的優先
+        apply(&mut p, vec![rule(2, 2, "BBB>BAQ"), rule(2, 0, "QQQ"), rule(0, 1, "BBB"), rule(0, 0, "AAA")]);
+        assert_eq!(p.script, "abc[BBB],#,d[QQQ],e[BBB>BAQ]");
+        // 沒有新規則：設定與手改的腳本都保留
+        p.script = "a".into();
+        apply(&mut p, vec![]);
+        assert_eq!((p.script.as_str(), p.lesson.cards.len()), ("a", 3));
+    }
+
+    #[test]
+    fn invalid_outline_leaves_profile_untouched() {
+        let mut p = profile();
+        let before = p.clone();
+        let mut o = outline(&p);
+        o.spoken.clear();
+        o.same_party = false;
+        assert!(p.edit(Outline { skipped: vec![1, 0], ..o.clone() }).is_err());
+        assert!(p.edit(Outline { skipped: vec![1, 99], ..o.clone() }).is_err());
+        assert!(p.edit(Outline { skipped: vec![1], watch: vec![note("  ", None)], ..o }).is_err());
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn reads_files_saved_before_outlines() {
+        let p = profile();
+        let mut v = serde_json::to_value(&p).unwrap();
+        v["lesson"].as_object_mut().unwrap().remove("skipped");
+        v["lesson"].as_object_mut().unwrap().remove("cards");
+        for s in v["lesson"]["spoken"].as_array_mut().unwrap() {
+            s.as_object_mut().unwrap().remove("edited");
+        }
+        v["watch"][0]["said"] = 0.into();
+        let old: Profile = serde_json::from_str(&v.to_string()).unwrap();
+        assert_eq!(old.lesson, p.lesson);
+        assert_eq!(old.watch[0].said, Some(0));
+    }
 }

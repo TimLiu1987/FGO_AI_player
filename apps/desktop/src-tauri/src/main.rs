@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use aifgo_ai::{AiConfig, Provider};
 use aifgo_core::adb::{find_adb, AdbDevice, AdbTouches};
 use aifgo_core::lesson::Watch;
+use aifgo_core::profile::Outline;
 use aifgo_core::record::{record, Demo};
 use aifgo_core::script::Script;
 use aifgo_core::speech::{find_helper, Listener, Narration};
@@ -174,8 +175,34 @@ struct ProfileView {
     color_order: String,
     has_support: bool,
     needs_review: bool,
+    same_servant: bool,
+    same_craft_essence: bool,
+    same_party: bool,
     watch: Vec<Watch>,
     lesson: Lesson,
+    /// 可能是重複點擊的步驟。
+    repeated: Vec<usize>,
+    /// 腳本和大綱產生的不同。
+    script_edited: bool,
+}
+
+impl From<Profile> for ProfileView {
+    fn from(p: Profile) -> Self {
+        Self {
+            needs_review: p.needs_review(),
+            repeated: p.lesson.repeated_taps(),
+            script_edited: p.script_edited(),
+            server: p.server,
+            script: p.script,
+            color_order: p.color_order,
+            has_support: p.support.is_some(),
+            same_servant: p.same_servant,
+            same_craft_essence: p.same_craft_essence,
+            same_party: p.same_party,
+            watch: p.watch,
+            lesson: p.lesson,
+        }
+    }
 }
 
 #[tauri::command]
@@ -192,26 +219,28 @@ fn list_profiles(app: AppHandle) -> Result<Vec<String>, String> {
 
 #[tauri::command]
 fn get_profile(app: AppHandle, name: String) -> Result<ProfileView, String> {
-    let p = Profile::load(&profile_path(&app, &name)?)?;
-    Ok(ProfileView {
-        needs_review: p.needs_review(),
-        server: p.server,
-        script: p.script,
-        color_order: p.color_order,
-        has_support: p.support.is_some(),
-        watch: p.watch,
-        lesson: p.lesson,
-    })
+    Ok(Profile::load(&profile_path(&app, &name)?)?.into())
 }
 
 #[tauri::command]
-fn update_profile(app: AppHandle, name: String, script: String, color_order: String) -> Result<(), String> {
+fn update_profile(app: AppHandle, name: String, script: String, color_order: String) -> Result<ProfileView, String> {
     Script::parse(&script).map_err(|e| e.to_string())?;
     let path = profile_path(&app, &name)?;
     let mut p = Profile::load(&path)?;
     p.script = script;
     p.color_order = color_order;
-    p.save(&path)
+    p.save(&path)?;
+    Ok(p.into())
+}
+
+/// 儲存使用者編輯的教學大綱。
+#[tauri::command]
+fn save_outline(app: AppHandle, name: String, outline: Outline) -> Result<ProfileView, String> {
+    let path = profile_path(&app, &name)?;
+    let mut p = Profile::load(&path)?;
+    p.edit(outline)?;
+    p.save(&path)?;
+    Ok(p.into())
 }
 
 #[tauri::command]
@@ -277,12 +306,11 @@ async fn interpret(app: AppHandle, name: String, ai: AiConfig) -> Result<Rules, 
     .map_err(|e| e.to_string())?
 }
 
-/// `rules` 為 `None` 代表不使用口說內容。
 #[tauri::command]
-fn apply_rules(app: AppHandle, name: String, rules: Option<Rules>) -> Result<(), String> {
+fn apply_rules(app: AppHandle, name: String, rules: Rules) -> Result<(), String> {
     let path = profile_path(&app, &name)?;
     let mut p = Profile::load(&path)?;
-    p.apply(&rules.unwrap_or_default());
+    p.apply(&rules);
     p.save(&path)
 }
 
@@ -317,6 +345,7 @@ fn main() {
             list_profiles,
             get_profile,
             update_profile,
+            save_outline,
             delete_profile,
             interpret,
             apply_rules,

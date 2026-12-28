@@ -45,7 +45,7 @@
           <select name="support">
             <option value="manual">我自己選</option>
             <option value="first">自動選第一位</option>
-            <option value="demo" hidden>和示範相同</option>
+            <option value="demo" hidden>照教學大綱的設定</option>
           </select>
         </label>
         <label>戰鬥腳本
@@ -61,6 +61,7 @@
             <dt>n1</dt><dd>寶具前先出 1 張卡</dd>
             <dt>x13</dt><dd>前排 1 換後排 3</dd>
             <dt>t2</dt><dd>鎖定敵人 2</dd>
+            <dt>[BBB]</dt><dd>寫在回合最後：指令卡湊三張 Buster，寶具也算一張。[BBB&gt;BAQ] 代表湊不到就改湊三色</dd>
             <dt>,</dt><dd>下一回合</dd>
             <dt>,#,</dt><dd>下一波</dd>
           </dl>
@@ -70,6 +71,10 @@
           <input name="color_order" maxlength="3" pattern="[BAQbaq]{3}" title="B、A、Q 各一次，例如 BAQ" required />
         </label>
         <label class="check"><input name="dry_run" type="checkbox" /> 試跑：停在出發前，不消耗體力</label>
+        <label class="check"><input name="use_apples" type="checkbox" /> 體力不足時使用金蘋果</label>
+        <label id="apples">最多幾顆（每次按開始重新計算）
+          <input name="gold_apples" type="number" min="1" max="99" required />
+        </label>
         <label class="check"><input name="skip_story" type="checkbox" /> 自動跳過劇情</label>
       </section>
 
@@ -106,7 +111,7 @@
         <button type="submit" id="start" class="primary">開始</button>
         <button type="button" id="stop" disabled>停止</button>
       </div>
-      <p class="note">體力不足或敗北時會停止，不會使用蘋果、令咒或聖晶石。</p>
+      <p class="note">敗北時會停止；體力不足時也會停止，除非勾選使用金蘋果（目前只支援日版）。不會使用聖晶石、令咒或其他回復道具。</p>
     </form>
 
     <main>
