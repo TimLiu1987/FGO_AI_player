@@ -1,3 +1,6 @@
 {
-  "bundle": { "externalBin": ["binaries/aifgo-speech"], "macOS": { "minimumSystemVersion": "26.0" } }
+  "bundle": {
+    "externalBin": ["binaries/aifgo-speech"],
+    "macOS": { "minimumSystemVersion": "26.0", "signingIdentity": "-", "hardenedRuntime": false }
+  }
 }
