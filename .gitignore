@@ -4,5 +4,4 @@ dist/
 .DS_Store
 .env*
 captures/
-apps/desktop/src-tauri/binaries/
 apps/desktop/src-tauri/gen/

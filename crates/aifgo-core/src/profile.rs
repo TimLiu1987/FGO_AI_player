@@ -79,7 +79,7 @@ pub struct Profile {
     /// 原始示範，讓使用者不必重錄就能重新整理規則。
     #[serde(default)]
     pub lesson: Lesson,
-    /// 使用者已確認口說整理出的規則。
+    /// 使用者已確認依說明整理出的規則。
     #[serde(default)]
     pub reviewed: bool,
 }
@@ -104,7 +104,7 @@ fn yes() -> bool {
 }
 
 impl Profile {
-    /// 有口說內容，但還沒整理或確認。
+    /// 有說明，但還沒整理或確認。
     pub fn needs_review(&self) -> bool {
         !self.reviewed && !self.lesson.spoken.is_empty()
     }
@@ -160,7 +160,7 @@ impl Profile {
         spoken.sort_by(|a, b| a.start.total_cmp(&b.start));
         let changed = spoken.len() != old.len() || !spoken.iter().zip(old).all(|(a, b)| same(a, b));
         if changed {
-            // 口說編號可能變了，舊規則也可能是依錯字整理的
+            // 說明編號可能變了，舊規則也可能是依錯字整理的
             watch.iter_mut().for_each(|w| w.said = None);
             self.reviewed = false;
         }
@@ -358,7 +358,7 @@ mod tests {
         assert!(p.needs_review());
         assert_eq!(p.watch, [note("看寶具", None)]);
 
-        // 沒有再改口說：維持未確認，已改正的標記也保留；過時的依據不可帶回來
+        // 沒有再改說明：維持未確認，已改正的標記也保留；過時的依據不可帶回來
         let mut o = outline(&p);
         o.same_party = false;
         o.spoken[1].edited = false;
@@ -369,7 +369,7 @@ mod tests {
 
         p.edit(Outline { confirmed: true, ..outline(&p) }).unwrap();
         assert!(p.reviewed);
-        // 改口說的同時確認
+        // 改說明的同時確認
         let mut o = Outline { confirmed: true, ..outline(&p) };
         o.spoken.remove(0);
         p.edit(o).unwrap();
@@ -486,5 +486,32 @@ mod tests {
         let old: Profile = serde_json::from_str(&v.to_string()).unwrap();
         assert_eq!(old.lesson, p.lesson);
         assert_eq!(old.watch[0].said, Some(0));
+    }
+
+    /// 舊版打法檔裡的句子是自動辨識的原文（edited=false），要能照常載入、編輯與存檔。
+    #[test]
+    fn old_sentences_can_be_loaded_and_edited() {
+        let mut v = serde_json::to_value(profile()).unwrap();
+        v["reviewed"] = false.into();
+        v["lesson"]["spoken"] = serde_json::json!([
+            { "start": 10.25, "end": 11.5, "text": "樹戰不重要", "edited": false },
+            { "start": 12.0, "end": 13.0, "text": "剛剛那個按錯了", "edited": false },
+        ]);
+        let mut p: Profile = serde_json::from_str(&v.to_string()).unwrap();
+        assert!(p.needs_review());
+        assert_eq!(serde_json::to_value(&p).unwrap(), v);
+
+        let mut o = outline(&p);
+        o.spoken[0].text = "助戰不重要".into();
+        p.edit(o).unwrap();
+        assert!(p.needs_review());
+        v["lesson"]["spoken"][0]["text"] = "助戰不重要".into();
+        v["lesson"]["spoken"][0]["edited"] = true.into();
+        v["watch"][0]["said"] = serde_json::Value::Null;
+        assert_eq!(serde_json::to_value(&p).unwrap(), v);
+
+        p.edit(Outline { confirmed: true, ..outline(&p) }).unwrap();
+        assert!(!p.needs_review());
+        assert_eq!(p.script, "abc");
     }
 }

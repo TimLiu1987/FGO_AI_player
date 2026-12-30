@@ -11,7 +11,6 @@ use aifgo_core::lesson::Watch;
 use aifgo_core::profile::Outline;
 use aifgo_core::record::{record, Demo};
 use aifgo_core::script::Script;
-use aifgo_core::speech::{find_helper, Listener, Narration};
 use aifgo_core::templates::Templates;
 use aifgo_core::vision::Frame;
 use aifgo_core::{screens, Device, Event, Lesson, Profile, Rules, RunConfig, Runner, Server, SystemClock};
@@ -248,22 +247,15 @@ fn delete_profile(app: AppHandle, name: String) -> Result<(), String> {
     std::fs::remove_file(profile_path(&app, &name)?).map_err(|e| format!("無法刪除：{e}"))
 }
 
-/// 錄製示範。只截圖、讀取觸控與收音，不會點擊遊戲。
+/// 錄製示範。只截圖與讀取觸控，不會點擊遊戲。
 #[tauri::command]
-fn start_demo(
-    app: AppHandle,
-    job: State<'_, Job>,
-    serial: String,
-    server: Server,
-    name: String,
-    voice: bool,
-) -> Result<(), String> {
+fn start_demo(app: AppHandle, job: State<'_, Job>, serial: String, server: Server, name: String) -> Result<(), String> {
     let path = profile_path(&app, &name)?;
     if path.exists() {
         return Err("已經有同名的打法，請換一個名稱".into());
     }
     spawn_job(app, job, move |app, cancel| {
-        match demo_blocking(app, &serial, server, voice, &cancel).and_then(|d| {
+        match demo_blocking(app, &serial, server, &cancel).and_then(|d| {
             d.profile.save(&path)?;
             Ok(d)
         }) {
@@ -278,23 +270,16 @@ fn start_demo(
     })
 }
 
-fn demo_blocking(app: &AppHandle, serial: &str, server: Server, voice: bool, cancel: &AtomicBool) -> Result<Demo, String> {
+fn demo_blocking(app: &AppHandle, serial: &str, server: Server, cancel: &AtomicBool) -> Result<Demo, String> {
     let mut sink = event_sink(app);
     let clock = SystemClock::default();
     let mut dev = find_adb().and_then(|adb| AdbDevice::connect(adb, serial)).map_err(|e| e.to_string())?;
-    let mut listener = None;
-    if voice {
-        let helper = find_helper().ok_or("這個版本不支援口說，請取消勾選後再示範")?;
-        let cancelled = || cancel.load(Ordering::Relaxed);
-        listener = Some(Listener::start(&helper, clock, &cancelled, &mut |m| sink(Event::Log(m)))?);
-    }
     let mut touches = AdbTouches::start(&dev, clock).map_err(|e| e.to_string())?;
     sink(Event::Log("開始錄製，請到 BlueStacks 從關卡列表自己打一場".into()));
-    let voice = listener.as_mut().map(|l| l as &mut dyn Narration);
-    record(&mut dev, &mut touches, &clock, server, voice, None, cancel, &mut sink).map_err(|e| e.message())
+    record(&mut dev, &mut touches, &clock, server, None, cancel, &mut sink).map_err(|e| e.message())
 }
 
-/// 請 AI 整理口說內容。只回傳結果，使用者確認後才由 `apply_rules` 套用。
+/// 請 AI 整理說明。只回傳結果，使用者確認後才由 `apply_rules` 套用。
 #[tauri::command]
 async fn interpret(app: AppHandle, name: String, ai: AiConfig) -> Result<Rules, String> {
     let path = profile_path(&app, &name)?;

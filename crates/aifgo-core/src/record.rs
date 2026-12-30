@@ -7,39 +7,17 @@ use std::time::Duration;
 
 use crate::device::{Device, TouchSource};
 use crate::learn::Learner;
-use crate::lesson::Spoken;
 use crate::profile::Profile;
 use crate::runner::{Clock, Event, StopReason};
-use crate::speech::Narration;
 use crate::templates::Server;
 use crate::vision::Frame;
 
 const TIMEOUT: Duration = Duration::from_secs(40 * 60);
-/// 戰鬥結束後讓使用者補充說明的時間。
-const REMARKS: Duration = Duration::from_secs(20);
 const KEEP_EVERY: Duration = Duration::from_millis(500);
 
 pub struct Demo {
     pub profile: Profile,
     pub warnings: Vec<String>,
-}
-
-fn hear(new: Vec<Spoken>, all: &mut Vec<Spoken>, on_event: &mut dyn FnMut(Event)) {
-    for s in new {
-        on_event(Event::Log(format!("你說：{}", s.text)));
-        all.push(s);
-    }
-}
-
-fn listen(
-    voice: &mut Option<&mut dyn Narration>,
-    all: &mut Vec<Spoken>,
-    on_event: &mut dyn FnMut(Event),
-) -> Result<(), StopReason> {
-    if let Some(v) = voice {
-        hear(v.poll().map_err(StopReason::Demo)?, all, on_event);
-    }
-    Ok(())
 }
 
 /// 錄到戰鬥結算為止。`keep` 指定時會把畫面與點擊存到該資料夾，供檢查判讀結果。
@@ -48,7 +26,6 @@ pub fn record(
     touches: &mut dyn TouchSource,
     clock: &dyn Clock,
     server: Server,
-    mut voice: Option<&mut dyn Narration>,
     keep: Option<PathBuf>,
     cancel: &AtomicBool,
     on_event: &mut dyn FnMut(Event),
@@ -64,7 +41,6 @@ pub fn record(
     let mut shown = None;
     let mut waiting = vec![];
     let mut seen_touch = false;
-    let mut spoken = vec![];
     // 開始前殘留的觸控不算
     touches.poll()?;
     while !learner.done() {
@@ -98,7 +74,6 @@ pub fn record(
             .iter()
             .filter_map(|t| Some((t.at.saturating_sub(start).as_secs_f32(), t.as_tap()?)))
             .collect();
-        listen(&mut voice, &mut spoken, on_event)?;
         let had_taps = !taps.is_empty();
         let step = learner.step(taps, Frame::new(&shot)?);
         for n in learner.take_notes() {
@@ -125,19 +100,6 @@ pub fn record(
     if !seen_touch {
         return Err(StopReason::Demo("整場都沒有讀到點擊，這台裝置可能不支援錄製示範".into()));
     }
-    if let Some(v) = voice {
-        on_event(Event::Log(format!("示範完成，還可以補充說明（{} 秒）", REMARKS.as_secs())));
-        let until = clock.now() + REMARKS;
-        while clock.now() < until && !cancel.load(Ordering::Relaxed) {
-            listen(&mut Some(&mut *v), &mut spoken, on_event)?;
-            clock.sleep(Duration::from_millis(200));
-        }
-        let rest = v.finish().map_err(StopReason::Demo)?;
-        hear(rest, &mut spoken, on_event);
-    }
-    let (mut profile, warnings) = learner.finish();
-    let t0 = start.as_secs_f32();
-    profile.lesson.spoken =
-        spoken.into_iter().map(|s| Spoken { start: s.start - t0, end: s.end - t0, ..s }).collect();
+    let (profile, warnings) = learner.finish();
     Ok(Demo { profile, warnings })
 }

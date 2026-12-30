@@ -367,7 +367,7 @@ function showOutline(name: string, p: Profile) {
     const todo = current.needs_review;
     status.className = todo ? "bad" : "note";
     status.textContent = todo
-      ? "口說還沒確認。改好錯字後，按下面其中一個按鈕才能開始刷。"
+      ? "說明還沒確認，要先按下面其中一個按鈕才能開始刷。按「用 AI 整理」並確認後，「加一句」的內容才會影響刷關；按「照這份大綱刷，不用 AI 整理」則只當筆記。"
       : current.watch.length
         ? "照這份大綱重播。有注意事項，刷關時需要能看圖的 AI。"
         : "照這份大綱重播，不需要 AI。";
@@ -447,7 +447,7 @@ function showOutline(name: string, p: Profile) {
     return box;
   };
 
-  // ---- 操作與口說 ----
+  // ---- 操作與說明 ----
 
   const groups: { title: string; steps: number[] }[] = [{ title: "進場前", steps: [] }];
   steps.forEach((s, i) => {
@@ -455,7 +455,7 @@ function showOutline(name: string, p: Profile) {
     if (groups[groups.length - 1].title !== title) groups.push({ title, steps: [] });
     groups[groups.length - 1].steps.push(i);
   });
-  /** 使用者常常先開口才點，所以用句子結束的時間來分組。 */
+  /** 舊版打法檔的句子常早於所指的操作開始，所以用結束的時間來分組。 */
   const groupOf = (s: Spoken) => {
     const step = steps.reduce((last, x, i) => (x.at <= s.end ? i : last), -1);
     return Math.max(0, groups.findIndex((g) => g.steps.includes(step)));
@@ -464,8 +464,8 @@ function showOutline(name: string, p: Profile) {
   const spokenRow = (s: Spoken, title: string, add: HTMLElement) => {
     const row = el("div", { className: "said" });
     row.append(
-      textBox(`${title}的口說`, s.text, "補一句說明", (v) => (s.text = v)),
-      removeButton(`刪除${title}的這句口說`, () => {
+      textBox(`${title}的說明`, s.text, "補一句說明", (v) => (s.text = v)),
+      removeButton(`刪除${title}的這句說明`, () => {
         spoken = spoken.filter((x) => x !== s);
         row.remove();
         add.focus();
@@ -481,7 +481,7 @@ function showOutline(name: string, p: Profile) {
     ];
     const last = Math.max(0, ...times(g).map((t) => t[1]));
     if (g + 1 === groups.length) return last + 0.1;
-    // 下一組的口說可能比這組最後的項目早開始，這時只能以操作為界
+    // 下一組的說明可能比這組最後的項目早開始，這時只能以操作為界
     const starts = times(g + 1).map((t) => t[0]).filter((t) => t > last);
     return last + Math.min(0.1, Math.max(0, Math.min(...starts) - last) / 2);
   };
@@ -519,7 +519,7 @@ function showOutline(name: string, p: Profile) {
       (pick ?? add).before(row);
       row.querySelector("textarea")!.focus();
     });
-    add.setAttribute("aria-label", `在${title}加一句口說`);
+    add.setAttribute("aria-label", `在${title}加一句說明`);
     for (const s of spoken) if (groupOf(s) === g) rows.push([s.start, spokenRow(s, title, add)]);
     rows.sort((x, y) => x[0] - y[0]);
     return el("section", { className: "turn" }, el("h3", { textContent: title }), ...rows.map((r) => r[1]), ...(pick ? [pick] : []), add);
@@ -559,7 +559,7 @@ function showOutline(name: string, p: Profile) {
       ),
       textBox("注意事項內容", w.instruction, "例如：3 號從者寶具沒滿，就先開他的第 2 個技能", (v) => {
         w.instruction = v;
-        // 改過就是使用者自己的指示，不再對應原本那句口說
+        // 改過就是使用者自己的指示，不再對應原本那句說明
         w.said = null;
       }),
     );
@@ -568,7 +568,7 @@ function showOutline(name: string, p: Profile) {
 
   review.replaceChildren(
     el("h2", { textContent: `${name}：教學大綱` }),
-    el("p", { className: "note", textContent: "打勾的操作重播時會執行。口說可以直接改錯字，改動會自動儲存。" }),
+    el("p", { className: "note", textContent: "打勾的操作重播時會執行。說明可以直接修改，改動會自動儲存。" }),
     ...sections,
     el(
       "section",
@@ -600,7 +600,7 @@ async function interpret(name: string) {
     field("ai_provider").focus();
     return;
   }
-  const waiting = el("p", { className: "note", textContent: "AI 正在整理你說的話…" });
+  const waiting = el("p", { className: "note", textContent: "AI 正在整理你的說明…" });
   waiting.setAttribute("role", "status");
   review.replaceChildren(el("h2", { textContent: name }), waiting);
   try {
@@ -621,7 +621,7 @@ function showRules(name: string, p: Profile, rules: Rules) {
   const key = (w: Watch) => JSON.stringify([w.wave, w.turn, w.when, w.instruction]);
   const fresh = new Set(rules.watch.map(key));
   const watch = [...rules.watch, ...p.watch.filter((w) => !fresh.has(key(w)))];
-  const quote = (i: number) => el("blockquote", { textContent: `你說：「${lesson.spoken[i].text}」` });
+  const quote = (i: number) => el("blockquote", { textContent: `你寫的：「${lesson.spoken[i].text}」` });
   const list = el("ul", { className: "rules" });
   const picks: { box: HTMLInputElement; text?: HTMLTextAreaElement }[] = [];
   const row = (label: string, checked: boolean, ...more: Node[]) => {
@@ -697,7 +697,7 @@ $("demo").addEventListener("click", async () => {
   if (!server) return setRunning(false);
   setRunning(true);
   try {
-    await invoke("start_demo", { serial: read().serial, server, name, voice: input("voice").checked });
+    await invoke("start_demo", { serial: read().serial, server, name });
     progress.textContent = "錄製示範中";
   } catch (e) {
     addLog(String(e));
@@ -789,7 +789,7 @@ void listen<Finished>("finished", async ({ payload: f }) => {
     $("teach-form").hidden = true;
     input("demo_name").value = "";
     await loadProfiles(f.profile);
-    if (current?.needs_review) addLog("請先在教學大綱改正聽錯的字，再按「用 AI 整理」或「照這份大綱刷」");
+    if (current) addLog("可以在教學大綱調整設定，或打字補充說明");
   }
 });
 

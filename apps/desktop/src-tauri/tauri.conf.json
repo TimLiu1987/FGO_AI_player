@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "identifier": "app.aifgo.desktop",
   "build": {
-    "beforeDevCommand": "../../scripts/build-speech.sh && pnpm dev",
+    "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "../../scripts/build-speech.sh && pnpm build",
+    "beforeBuildCommand": "pnpm build",
     "frontendDist": "../dist"
   },
   "app": {

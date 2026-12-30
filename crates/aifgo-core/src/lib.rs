@@ -15,7 +15,6 @@ pub mod record;
 pub mod runner;
 pub mod screens;
 pub mod script;
-pub mod speech;
 pub mod stage;
 pub mod templates;
 pub mod vision;

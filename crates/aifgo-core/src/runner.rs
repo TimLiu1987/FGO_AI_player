@@ -283,7 +283,7 @@ impl<'a> Runner<'a> {
 
     fn main_loop(&mut self) -> Res<std::convert::Infallible> {
         if self.profile.as_ref().is_some_and(|p| p.needs_review()) {
-            return Err(StopReason::Config("這份示範的口說內容還沒整理並確認".into()));
+            return Err(StopReason::Config("這份示範的說明還沒整理並確認".into()));
         }
         if self.ai.is_none() && self.profile.as_ref().is_some_and(|p| !p.watch.is_empty()) {
             return Err(StopReason::Config("這份示範有注意事項，需要先設定 AI".into()));

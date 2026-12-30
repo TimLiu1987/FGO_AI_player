@@ -1,4 +1,4 @@
-//! 一次示範教了什麼：操作步驟、口說內容，以及 AI 從中整理出的規則。
+//! 一次示範教了什麼：操作步驟、補充說明，以及 AI 從中整理出的規則。
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -31,7 +31,7 @@ pub struct Spoken {
     pub start: f32,
     pub end: f32,
     pub text: String,
-    /// 玩家改過或自己加的句子，不是語音辨識的原文。
+    /// 玩家自己打的或改過的句子。`false` 是舊版打法檔裡自動辨識的原文，可能有錯字。
     #[serde(default)]
     pub edited: bool,
 }
@@ -72,14 +72,14 @@ pub struct Watch {
     pub turn: usize,
     pub when: When,
     pub instruction: String,
-    /// 依據的是哪一句口說。使用者自己加的，或口說改過之後，沒有依據。
+    /// 依據的是哪一句說明。使用者自己加的，或說明改過之後，沒有依據。
     pub said: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Skip {
     pub step: usize,
-    /// 依據的是哪一句口說。
+    /// 依據的是哪一句說明。
     pub said: usize,
 }
 
@@ -90,7 +90,7 @@ pub struct CardRule {
     pub wave: usize,
     pub turn: usize,
     pub combo: Combo,
-    /// 依據的是哪一句口說。
+    /// 依據的是哪一句說明。
     pub said: usize,
 }
 
@@ -121,7 +121,7 @@ impl Default for Rules {
     }
 }
 
-/// AI 對口說內容的理解。
+/// AI 對說明的理解。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rules {
     pub summary: String,
@@ -133,32 +133,32 @@ pub struct Rules {
     pub watch: Vec<Watch>,
     #[serde(default)]
     pub cards: Vec<CardRule>,
-    /// 聽不懂或做不到的要求，要讓使用者知道。
+    /// 看不懂或做不到的要求，要讓使用者知道。
     pub unclear: Vec<String>,
 }
 
-const TEACH: &str = "你是 Fate/Grand Order 周回助手。玩家示範了一場戰鬥，同時口頭說明。\
-你會收到依時間排列的操作步驟與語音辨識文字。請把口頭說明整理成重播時要遵守的規則。
+const TEACH: &str = "你是 Fate/Grand Order 周回助手。玩家示範了一場戰鬥，再打字補充說明。\
+你會收到依時間排列的操作步驟與說明，說明的時間代表它在示範中的位置。請把說明整理成重播時要遵守的規則。
 
-- 語音辨識會有同音錯字（例如「樹戰」是「助戰」、「重者」是「從者」），請依遊戲用語與前後操作修正。
-- 標示「（玩家已改正）」的口說是玩家親自改過的文字，請照字面理解。
-- 「這個」「剛剛那個」指的是說話當下或前一個操作，用時間判斷。
-- skip_steps：只列出玩家說按錯、不需要、可以忽略的操作。step 是操作編號，said 是作為依據的口說編號。\
+- 說明可能有同音錯字（例如「樹戰」是「助戰」、「重者」是「從者」），請依遊戲用語與前後操作修正。
+- 標示「（玩家已改正）」的說明是玩家親自打的文字，請照字面理解。
+- 「這個」「剛剛那個」指的是說明當下或前一個操作，用時間判斷。
+- skip_steps：只列出玩家說按錯、不需要、可以忽略的操作。step 是操作編號，said 是作為依據的說明編號。\
 玩家沒有評論的操作一律保留，不可列入。大多數操作都應該保留。
 - 標示「（已略過）」的操作本來就不會執行，不必再列入 skip_steps。
 - same_servant / same_craft_essence：預設 false。只有玩家明確說助戰一定要某位從者或某張禮裝時才改成 true。
 - same_party：預設 true。只有玩家明確說隊伍不重要時才改成 false。
 - watch：需要在重播時看畫面才能判斷的事，例如寶具有沒有充滿、敵人血量。instruction 要寫成完整、獨立看得懂的指示，\
 包含條件與該做的事。wave、turn 從 1 起算，0 代表每一波或每一回合。施放技能前判斷用 before_skills，\
-技能放完、攻擊前判斷用 before_attack。said 是作為依據的口說編號。程式本來就會照步驟重播，單純「這個一定要放」不必列入。
+技能放完、攻擊前判斷用 before_attack。said 是作為依據的說明編號。程式本來就會照步驟重播，單純「這個一定要放」不必列入。
 - cards：玩家對指令卡顏色的偏好，例如「湊三紅卡」「三 B」「三色卡」。combo 是依序嘗試的組合，寶具也算一張：\
 BBB＝三紅（Buster）、AAA＝三藍（Arts）、QQQ＝三綠（Quick）；BBB>BAQ＝先三紅，湊不到就三色，AAA>ABQ、QQQ>QAB 類推。\
-wave、turn 從 1 起算，0 代表每一波或每一回合。said 是作為依據的口說編號。這類偏好只放 cards，不必放 watch。\
+wave、turn 從 1 起算，0 代表每一波或每一回合。said 是作為依據的說明編號。這類偏好只放 cards，不必放 watch。\
 只說「隨意」不用填；「第一張放寶具」已經在操作步驟裡，不必填，也不必列入 unclear。
-- unclear：聽不懂、互相矛盾、或這些規則表達不了的要求。使用蘋果、令咒、聖晶石的要求一律放這裡，程式不會執行。
+- unclear：看不懂、互相矛盾、或這些規則表達不了的要求。使用蘋果、令咒、聖晶石的要求一律放這裡，程式不會執行。
 - 沒提到的事不要自行補充。summary 與 instruction 用繁體中文。
 
-範例（只示範格式，不要照抄內容）：操作 3 之後口說 0 是「剛剛那個案錯了」，操作 7 之前口說 1 是「第二波要看敵人剩多少血，超過五萬就多開一號從者的第二個技能」。
+範例（只示範格式，不要照抄內容）：操作 3 之後說明 0 是「剛剛那個案錯了」，操作 7 之前說明 1 是「第二波要看敵人剩多少血，超過五萬就多開一號從者的第二個技能」。
 skip_steps 是 [{\"step\":3,\"said\":0}]，操作 7 不列入。\
 watch 是 [{\"wave\":2,\"turn\":0,\"when\":\"before_skills\",\"instruction\":\"如果敵人血量超過 5 萬，先多開 1 號從者的第 2 個技能，再照原定操作進行\",\"said\":1}]。\
 兩句都沒提到指令卡，所以 cards 是 []。";
@@ -262,7 +262,7 @@ impl Lesson {
         self.steps.get(i).is_some_and(|s| matches!(s.item, Some(Item::Action(_) | Item::Np { .. })))
     }
 
-    /// 操作與口說依時間合併成一份逐字稿。
+    /// 操作與說明依時間合併成一份逐字稿。
     pub fn timeline(&self) -> String {
         let steps = self.steps.iter().enumerate().map(|(i, s)| {
             let turn = s.turn.map_or(String::new(), |(w, t)| format!("第 {} 波第 {} 回合 ", w + 1, t + 1));
@@ -272,14 +272,14 @@ impl Lesson {
         });
         let spoken = self.spoken.iter().enumerate().map(|(i, s)| {
             let edited = if s.edited { "（玩家已改正）" } else { "" };
-            (s.start, format!("[{:.1}–{:.1}s] 口說 {i}：「{}」{edited}", s.start, s.end, s.text))
+            (s.start, format!("[{:.1}–{:.1}s] 說明 {i}：「{}」{edited}", s.start, s.end, s.text))
         });
         let mut lines: Vec<_> = steps.chain(spoken).collect();
         lines.sort_by(|a, b| a.0.total_cmp(&b.0));
         lines.into_iter().map(|l| l.1).collect::<Vec<_>>().join("\n")
     }
 
-    /// 請 AI 把口說整理成規則。結果要先給使用者確認才能使用。
+    /// 請 AI 把說明整理成規則。結果要先給使用者確認才能使用。
     pub fn interpret(&self, ai: &mut dyn Ai) -> Result<Rules, String> {
         let int = || json!({ "type": "integer" });
         let text = || json!({ "type": "string" });
@@ -306,20 +306,20 @@ impl Lesson {
         rules.skip_steps.retain(|k| !self.skipped.contains(&k.step));
         rules.skip_steps.sort_by_key(|k| k.step);
         rules.skip_steps.dedup_by_key(|k| k.step);
-        // 每條規則都要有使用者的原話佐證，避免模型自行刪掉或加上動作
+        // 每條規則都要有使用者寫的說明佐證，避免模型自行刪掉或加上動作
         let Rules { skip_steps, watch, cards, unclear, .. } = &mut rules;
         skip_steps.retain(|k| {
             let ok = self.can_skip(k.step) && k.said < self.spoken.len();
             if !ok {
                 let what = self.steps.get(k.step).map_or("不存在的操作", |s| &s.text);
-                unclear.push(format!("AI 想略過「{what}」，但找不到你說過的依據，所以保留"));
+                unclear.push(format!("AI 想略過「{what}」，但說明裡找不到依據，所以保留"));
             }
             ok
         });
         watch.retain(|w| {
             let ok = !w.instruction.trim().is_empty() && w.said.is_some_and(|s| s < self.spoken.len());
             if !ok {
-                unclear.push(format!("AI 想加入「{}」，但找不到你說過的依據，所以不採用", w.instruction));
+                unclear.push(format!("AI 想加入「{}」，但說明裡找不到依據，所以不採用", w.instruction));
             }
             ok
         });
@@ -328,7 +328,7 @@ impl Lesson {
                 && c.said < self.spoken.len()
                 && self.turns().iter().any(|&at| covers((c.wave, c.turn), at));
             if !ok {
-                unclear.push(format!("AI 想讓指令卡湊「{}」，但找不到你說過的依據或對應的回合，所以不採用", c.combo));
+                unclear.push(format!("AI 想讓指令卡湊「{}」，但說明裡找不到依據，或沒有對應的回合，所以不採用", c.combo));
             }
             ok
         });
@@ -500,7 +500,7 @@ mod tests {
         assert_eq!(r.skip_steps.iter().map(|k| k.step).collect::<Vec<_>>(), [2]);
         assert_eq!((r.watch.len(), r.unclear.len()), (1, 3));
         assert!(!r.same_craft_essence);
-        // 口說排在它所指的操作之後
+        // 說明排在它所指的操作之後
         let (step, said) = (ai.1.find("操作 2").unwrap(), ai.1.find("按錯").unwrap());
         assert!(step < said && said < ai.1.find("操作 3").unwrap());
         let w = &r.watch[0];

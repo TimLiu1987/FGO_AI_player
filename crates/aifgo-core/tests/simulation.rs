@@ -8,6 +8,7 @@ use aifgo_core::geom::{Point, Region};
 use aifgo_core::templates::{GoldApple, Templates, Tpl};
 use aifgo_core::cards::Combo;
 use aifgo_core::lesson::{Spoken, TurnCards, Watch, When};
+use aifgo_core::profile::Outline;
 use aifgo_core::record::record;
 use aifgo_core::{locations as loc, *};
 use image::{Rgb, RgbImage};
@@ -664,21 +665,6 @@ impl Device for SlowDevice {
     }
 }
 
-/// 在指定時間說完一句話。
-struct Voice(Vec<Spoken>, FakeClock);
-
-impl speech::Narration for Voice {
-    fn poll(&mut self) -> Result<Vec<Spoken>, String> {
-        let now = self.1.now().as_secs_f32();
-        let (done, later) = self.0.drain(..).partition(|s| s.end <= now);
-        self.0 = later;
-        Ok(done)
-    }
-    fn finish(&mut self) -> Result<Vec<Spoken>, String> {
-        Ok(std::mem::take(&mut self.0))
-    }
-}
-
 /// 依序回覆固定內容，並記下收到的文字與圖片大小。
 #[derive(Clone, Default)]
 struct FakeAi {
@@ -701,15 +687,6 @@ impl Ai for FakeAi {
 }
 
 fn demonstrate(plan: Vec<(S, Point)>, setup: impl FnOnce(&mut Game)) -> Result<record::Demo, StopReason> {
-    demonstrate_aloud(plan, vec![], setup)
-}
-
-fn demonstrate_aloud(
-    plan: Vec<(S, Point)>,
-    said: Vec<Spoken>,
-    setup: impl FnOnce(&mut Game),
-) -> Result<record::Demo, StopReason> {
-    let aloud = !said.is_empty();
     let mut game = Game::default();
     setup(&mut game);
     let clock = FakeClock::default();
@@ -719,9 +696,7 @@ fn demonstrate_aloud(
         tpl: Arc::new(Templates::load(Server::Jp)),
     };
     let mut player = Player { dev: dev.clone(), plan: plan.into(), ready_at: Duration::from_millis(600), seen: S::Unknown };
-    let mut voice = Voice(said, clock.clone());
-    let voice = aloud.then_some(&mut voice as &mut dyn speech::Narration);
-    record(&mut SlowDevice(dev), &mut player, &clock, Server::Jp, voice, None, &AtomicBool::new(false), &mut |e| {
+    record(&mut SlowDevice(dev), &mut player, &clock, Server::Jp, None, &AtomicBool::new(false), &mut |e| {
         if let Event::Log(e) = e {
             println!("{e}");
         }
@@ -865,12 +840,24 @@ fn demo_must_start_from_the_quest_list_and_win() {
 }
 
 #[test]
-fn narration_becomes_rules_that_change_the_replay() {
-    let say = |start: f32, text: &str| Spoken { start, end: start + 1.0, text: text.into(), edited: false };
-    let demo = demonstrate_aloud(full_demo(), vec![say(0.2, "禮裝不重要"), say(3.0, "剛剛那個按錯了")], |_| {})
-        .map_err(|e| e.message())
-        .unwrap();
-    let mut p = demo.profile;
+fn typed_notes_become_rules_that_change_the_replay() {
+    let mut p = demonstrate(full_demo(), |_| {}).map_err(|e| e.message()).unwrap().profile;
+    // 剛錄完沒有說明，不必確認
+    assert!(p.lesson.spoken.is_empty() && !p.needs_review());
+
+    let step = p.lesson.steps.iter().position(|s| s.text.starts_with("從者 1 技能 2")).unwrap();
+    let typed = |at: f32, text: &str| Spoken { start: at, end: at, text: text.into(), edited: true };
+    p.edit(Outline {
+        spoken: vec![typed(0.2, "禮裝不重要"), typed(p.lesson.steps[step].at + 0.1, "剛剛那個按錯了")],
+        skipped: p.lesson.skipped.clone(),
+        cards: p.lesson.cards.clone(),
+        same_servant: p.same_servant,
+        same_craft_essence: p.same_craft_essence,
+        same_party: p.same_party,
+        watch: p.watch.clone(),
+        confirmed: false,
+    })
+    .unwrap();
     let text = p.lesson.timeline();
     assert_eq!(p.lesson.spoken.len(), 2, "{text}");
     assert!(text.contains("禮裝不重要") && text.contains("從者 1 技能 2，目標 2"), "{text}");
@@ -879,7 +866,6 @@ fn narration_becomes_rules_that_change_the_replay() {
     let o = play_with(|_| {}, demo_cfg(&p), Some(p.clone()));
     assert!(matches!(o.reason, StopReason::Config(_)) && o.taps.is_empty());
 
-    let step = p.lesson.steps.iter().position(|s| s.text.starts_with("從者 1 技能 2")).unwrap();
     let reply = format!(
         r#"{{"summary":"","skip_steps":[{{"step":{step},"said":1}}],"same_servant":true,"same_craft_essence":false,"same_party":true,"watch":[],"unclear":[]}}"#
     );

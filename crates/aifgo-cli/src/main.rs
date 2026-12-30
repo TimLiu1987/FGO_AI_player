@@ -5,7 +5,6 @@ use std::time::Instant;
 
 use aifgo_ai::{AiConfig, Provider};
 use aifgo_core::adb::{find_adb, list_devices, AdbDevice, AdbTouches};
-use aifgo_core::speech::{find_helper, Listener, Narration};
 use aifgo_core::templates::Templates;
 use aifgo_core::vision::Frame;
 use aifgo_core::*;
@@ -42,20 +41,17 @@ enum Cmd {
     Learn {
         /// 學到的內容存到這個檔案
         out: PathBuf,
-        /// 同時錄下口頭說明（在本機辨識，錄音不存檔）
-        #[arg(long)]
-        voice: bool,
         /// 把示範的畫面與點擊存到這個資料夾，供檢查
         #[arg(long)]
         keep: Option<PathBuf>,
     },
-    /// 請 AI 把示範時的口頭說明整理成規則
+    /// 請 AI 把示範的說明整理成規則
     Interpret {
         profile: PathBuf,
         /// 直接套用並存檔；不加則只顯示
         #[arg(long)]
         apply: bool,
-        /// 不使用口說內容，完全照操作重播
+        /// 不使用說明，完全照操作重播
         #[arg(long, conflicts_with = "apply")]
         discard: bool,
         #[command(flatten)]
@@ -139,16 +135,16 @@ fn parse_provider(s: &str) -> Result<Provider, String> {
 fn print_rules(r: &Rules, lesson: &Lesson, script: &str) {
     println!("AI 的理解：{}", r.summary);
     for k in &r.skip_steps {
-        println!("  略過：{}（你說「{}」）", lesson.steps[k.step].text, lesson.spoken[k.said].text);
+        println!("  略過：{}（你寫的：「{}」）", lesson.steps[k.step].text, lesson.spoken[k.said].text);
     }
     let same = |b| if b { "要相同" } else { "不限" };
     println!("  助戰從者{}、助戰禮裝{}、隊伍（不含助戰）{}", same(r.same_servant), same(r.same_craft_essence), same(r.same_party));
     let n = |v: usize, unit: &str| if v == 0 { format!("每{unit}") } else { format!("第 {v} {unit}") };
     for c in &r.cards {
-        println!("  指令卡（{}{}）：湊 {}（你說「{}」）", n(c.wave, "波"), n(c.turn, "回合"), c.combo, lesson.spoken[c.said].text);
+        println!("  指令卡（{}{}）：湊 {}（你寫的：「{}」）", n(c.wave, "波"), n(c.turn, "回合"), c.combo, lesson.spoken[c.said].text);
     }
     for w in &r.watch {
-        println!("  注意（{}{}，{:?}）：{}（你說「{}」）", n(w.wave, "波"), n(w.turn, "回合"), w.when, w.instruction, w.said.map_or("", |s| &lesson.spoken[s].text));
+        println!("  注意（{}{}，{:?}）：{}（你寫的：「{}」）", n(w.wave, "波"), n(w.turn, "回合"), w.when, w.instruction, w.said.map_or("", |s| &lesson.spoken[s].text));
     }
     for u in &r.unclear {
         println!("  無法處理：{u}");
@@ -212,7 +208,7 @@ fn main() -> Result<()> {
                 println!("{mark} {score:.3}  {}（{t:?}）", s.label());
             }
         }
-        Cmd::Learn { out, voice, keep } => {
+        Cmd::Learn { out, keep } => {
             let mut dev = connect()?;
             let pkg = dev.foreground_package()?.unwrap_or_default();
             let Some(server) = Server::from_package(&pkg) else { bail!("前景不是日版或台版 FGO（目前是 {pkg}）") };
@@ -220,13 +216,6 @@ fn main() -> Result<()> {
             let cancel = Arc::new(AtomicBool::new(false));
             let c = cancel.clone();
             ctrlc::set_handler(move || c.store(true, Ordering::Relaxed))?;
-            let mut listener = None;
-            if voice {
-                let helper = find_helper().context("找不到語音輔助程式，請先執行 scripts/build-speech.sh")?;
-                let cancelled = || cancel.load(Ordering::Relaxed);
-                let l = Listener::start(&helper, clock, &cancelled, &mut |s| println!("{s}")).map_err(anyhow::Error::msg)?;
-                listener = Some(l);
-            }
             let mut touches = AdbTouches::start(&dev, clock)?;
             println!("開始錄製，請從關卡列表自己打一場（Ctrl+C 取消）");
             let demo = record::record(
@@ -234,7 +223,6 @@ fn main() -> Result<()> {
                 &mut touches,
                 &clock,
                 server,
-                listener.as_mut().map(|l| l as &mut dyn Narration),
                 keep,
                 &cancel,
                 &mut |e| match e {
@@ -257,7 +245,7 @@ fn main() -> Result<()> {
                 p.apply(&Rules::default());
                 p.script = p.lesson.script().to_string();
                 p.save(&path).map_err(anyhow::Error::msg)?;
-                println!("已改為照操作重播，不使用口說");
+                println!("已改為照操作重播，不使用說明");
                 return Ok(());
             }
             println!("{}\n", p.lesson.timeline());
