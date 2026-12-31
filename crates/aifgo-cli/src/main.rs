@@ -77,9 +77,8 @@ enum Cmd {
         /// 停在隊伍確認畫面，不出發也不消耗體力
         #[arg(long)]
         dry_run: bool,
-        /// 體力不足時最多使用幾顆金蘋果（目前只支援日版）；預設不使用
-        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=99))]
-        gold_apples: u32,
+        #[command(flatten)]
+        apples: AppleArgs,
         #[command(flatten)]
         ai: AiArgs,
         /// 自動選第一位助戰；不加則由你手動選
@@ -94,6 +93,23 @@ enum Cmd {
         #[arg(long)]
         record: Option<PathBuf>,
     },
+}
+
+// 用一般註解，否則 clap 會拿它蓋掉 run 的說明
+#[derive(clap::Args)]
+struct AppleArgs {
+    /// 體力不足時最多使用幾顆銅蘋果（赤銅，+10）：0–99，或 unlimited（不限）。回復量少的先用，目前只支援日版；預設都不使用
+    #[arg(long, default_value = "0", value_parser = parse_limit)]
+    copper_apples: FruitLimit,
+    /// 最多使用幾顆藍蘋果（青銅，+40），或 unlimited
+    #[arg(long, default_value = "0", value_parser = parse_limit)]
+    blue_apples: FruitLimit,
+    /// 最多使用幾顆銀蘋果（白銀，50%），或 unlimited
+    #[arg(long, default_value = "0", value_parser = parse_limit)]
+    silver_apples: FruitLimit,
+    /// 最多使用幾顆金蘋果（黃金，全滿），或 unlimited
+    #[arg(long, default_value = "0", value_parser = parse_limit)]
+    gold_apples: FruitLimit,
 }
 
 #[derive(clap::Args)]
@@ -150,6 +166,14 @@ fn print_rules(r: &Rules, lesson: &Lesson, script: &str) {
         println!("  無法處理：{u}");
     }
     println!("  腳本：{script}");
+}
+
+fn parse_limit(s: &str) -> Result<FruitLimit, String> {
+    if s == "unlimited" {
+        return Ok(FruitLimit::Unlimited);
+    }
+    let n = s.parse().ok().filter(|n| *n <= 99);
+    n.map(FruitLimit::Count).ok_or_else(|| "請輸入 0–99，或 unlimited（不限）".into())
 }
 
 fn parse_server(s: &str) -> Result<Server, String> {
@@ -260,12 +284,11 @@ fn main() -> Result<()> {
         }
         Cmd::Models { ai } => {
             for m in aifgo_ai::list_models(&ai.required()?).map_err(anyhow::Error::msg)? {
-                println!("{m}");
+                println!("{}（{}）", m.id, if m.vision { "可以看圖" } else { "不能看圖" });
             }
         }
-        Cmd::Run { runs, script, colors, profile, dry_run, gold_apples, ai, first_support, skip_story, save_last, record } => {
+        Cmd::Run { runs, script, colors, profile, dry_run, apples, ai, first_support, skip_story, save_last, record } => {
             let profile = profile.map(|p| Profile::load(&p)).transpose().map_err(anyhow::Error::msg)?;
-            let ai = ai.config()?.map(aifgo_ai::connect).transpose().map_err(anyhow::Error::msg)?;
             let mut dev = connect()?;
             let pkg = dev.foreground_package()?.unwrap_or_default();
             let Some(server) = Server::from_package(&pkg) else { bail!("前景不是日版或台版 FGO（目前是 {pkg}）") };
@@ -281,12 +304,17 @@ fn main() -> Result<()> {
                 },
                 skip_story,
                 dry_run,
-                gold_apples,
+                copper_apples: apples.copper_apples,
+                blue_apples: apples.blue_apples,
+                silver_apples: apples.silver_apples,
+                gold_apples: apples.gold_apples,
                 ..Default::default()
             };
             let cancel = Arc::new(AtomicBool::new(false));
             let c = cancel.clone();
             ctrlc::set_handler(move || c.store(true, Ordering::Relaxed))?;
+            let ai = aifgo_ai::ready(profile.as_ref(), || ai.config().map_err(|e| e.to_string()), &cancel, |m| println!("{m}"))
+                .map_err(anyhow::Error::msg)?;
             if let Some(d) = &record {
                 std::fs::create_dir_all(d).with_context(|| d.display().to_string())?;
             }
@@ -333,4 +361,27 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_exact_word_means_unlimited() {
+        let limits = |args: &[&str]| {
+            let cli = Cli::try_parse_from(["aifgo", "run"].iter().chain(args)).ok()?;
+            let Cmd::Run { apples: a, .. } = cli.cmd else { unreachable!() };
+            Some([a.copper_apples, a.blue_apples, a.silver_apples, a.gold_apples])
+        };
+        let none = FruitLimit::Count(0);
+        assert_eq!(limits(&[]), Some([none; 4]));
+        assert_eq!(
+            limits(&["--copper-apples", "unlimited", "--gold-apples", "99"]),
+            Some([FruitLimit::Unlimited, none, none, FruitLimit::Count(99)])
+        );
+        for bad in ["100", "-1", "", "all", "Unlimited", "1.5"] {
+            assert_eq!(limits(&[&format!("--blue-apples={bad}")]), None, "{bad}");
+        }
+    }
 }

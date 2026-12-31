@@ -61,6 +61,7 @@
             <dt>x13</dt><dd>前排 1 換後排 3</dd>
             <dt>t2</dt><dd>鎖定敵人 2</dd>
             <dt>[BBB]</dt><dd>寫在回合最後：指令卡湊三張 Buster，寶具也算一張。[BBB&gt;BAQ] 代表湊不到就改湊三色</dd>
+            <dt>[S]</dt><dd>寫在回合最後：優先選和寶具同一位從者的指令卡，可和 [BBB] 並用</dd>
             <dt>,</dt><dd>下一回合</dd>
             <dt>,#,</dt><dd>下一波</dd>
           </dl>
@@ -70,10 +71,38 @@
           <input name="color_order" maxlength="3" pattern="[BAQbaq]{3}" title="B、A、Q 各一次，例如 BAQ" required />
         </label>
         <label class="check"><input name="dry_run" type="checkbox" /> 試跑：停在出發前，不消耗體力</label>
-        <label class="check"><input name="use_apples" type="checkbox" /> 體力不足時使用金蘋果</label>
-        <label id="apples">最多幾顆（每次按開始重新計算）
-          <input name="gold_apples" type="number" min="1" max="99" required />
-        </label>
+        <fieldset class="fruits">
+          <legend>體力不足時使用（目前只支援日版）</legend>
+          <div class="fruit">
+            <label class="check"><input name="use_copper" type="checkbox" /> 赤銅（銅蘋果）+10</label>
+            <span class="limit" id="copper-count">
+              <label class="check">最多 <input name="copper_apples" type="number" min="1" max="99" required /> 顆</label>
+              <label class="check"><input name="unlimited_copper" type="checkbox" aria-label="赤銅不限數量" /> 不限</label>
+            </span>
+          </div>
+          <div class="fruit">
+            <label class="check"><input name="use_blue" type="checkbox" /> 青銅（藍蘋果）+40</label>
+            <span class="limit" id="blue-count">
+              <label class="check">最多 <input name="blue_apples" type="number" min="1" max="99" required /> 顆</label>
+              <label class="check"><input name="unlimited_blue" type="checkbox" aria-label="青銅不限數量" /> 不限</label>
+            </span>
+          </div>
+          <div class="fruit">
+            <label class="check"><input name="use_silver" type="checkbox" /> 白銀（銀蘋果）50%</label>
+            <span class="limit" id="silver-count">
+              <label class="check">最多 <input name="silver_apples" type="number" min="1" max="99" required /> 顆</label>
+              <label class="check"><input name="unlimited_silver" type="checkbox" aria-label="白銀不限數量" /> 不限</label>
+            </span>
+          </div>
+          <div class="fruit">
+            <label class="check"><input name="use_gold" type="checkbox" /> 黃金（金蘋果）全滿</label>
+            <span class="limit" id="gold-count">
+              <label class="check">最多 <input name="gold_apples" type="number" min="1" max="99" required /> 顆</label>
+              <label class="check"><input name="unlimited_gold" type="checkbox" aria-label="黃金不限數量" /> 不限</label>
+            </span>
+          </div>
+          <p class="note">由上往下，回復量少的先用；不能用時換下一種。上限以顆計算，每次按開始重新計算。勾選「不限」時，會用到道具用完或刷滿場數為止。</p>
+        </fieldset>
         <label class="check"><input name="skip_story" type="checkbox" /> 自動跳過劇情</label>
       </section>
 
@@ -97,20 +126,21 @@
           </label>
           <label>模型
             <div class="row">
-              <input name="ai_model" list="models" spellcheck="false" autocomplete="off" />
+              <select name="ai_model"></select>
               <button type="button" id="load-models">讀取清單</button>
             </div>
           </label>
-          <datalist id="models"></datalist>
-          <p id="ai-status" class="note" role="status">API key 存在系統鑰匙圈。按「用 AI 整理」時的操作步驟與說明，以及有注意事項時的戰鬥畫面、原定操作與注意事項，會傳給你選的 AI。</p>
+          <input name="ai_custom" aria-label="自行輸入模型名稱" placeholder="輸入模型名稱後按 Enter" spellcheck="false" autocomplete="off" hidden />
+          <p id="ai-status" class="note" role="status"></p>
+          <p class="note">選好模型後會傳一張色塊圖，測試能不能看圖。API key 存在系統鑰匙圈。按「用 AI 整理」時的操作步驟與說明，以及有注意事項時的戰鬥畫面、原定操作與注意事項，會傳給你選的 AI。</p>
         </div>
       </section>
 
       <div class="actions">
-        <button type="submit" id="start" class="primary">開始</button>
+        <button type="button" id="start" class="primary" title="Ctrl+Enter" aria-keyshortcuts="Control+Enter">開始</button>
         <button type="button" id="stop" disabled>停止</button>
       </div>
-      <p class="note">敗北時會停止；體力不足時也會停止，除非勾選使用金蘋果（目前只支援日版）。不會使用聖晶石、令咒或其他回復道具。</p>
+      <p class="note">也可以按 Ctrl+Enter 開始。敗北時會停止；體力不足時也會停止，除非勾選要使用的果實。不會使用聖晶石或令咒。</p>
     </form>
 
     <main>

@@ -4,6 +4,7 @@
 //! - `x13` 換人（前排 1 換後排 3）、`t2` 指定敵人
 //! - `4`..`6` 寶具、`n1` 寶具前先出幾張卡、`0` 不做任何事
 //! - `[BBB]` 寫在回合最後：指令卡要湊的組合，寶具也算一張；`[BBB>BAQ]` 代表湊不到再試下一組
+//! - `[S]` 寫在回合最後：指令卡優先選和寶具同一位從者的，可以和組合並用
 //! - `,` 下一回合、`,#,` 下一波
 
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,8 @@ pub struct Turn {
     pub nps: Vec<usize>,
     pub cards_before_np: usize,
     pub combo: Combo,
+    /// 指令卡優先選和（第一個）寶具同一位從者的。
+    pub np_servant: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -145,6 +148,9 @@ fn turn_text(t: &Turn) -> String {
     if !t.combo.is_empty() {
         s += &format!("[{}]", t.combo);
     }
+    if t.np_servant {
+        s += "[S]";
+    }
     s
 }
 
@@ -197,15 +203,30 @@ fn parse_turn(s: &str) -> Result<Turn, String> {
             }
             '0' => {}
             '[' => {
-                let rest: String = it.by_ref().collect();
-                let (combo, after) = rest.split_once(']').ok_or("「[」後面少了「]」")?;
-                if !after.is_empty() {
-                    return Err("指令卡組合 [ ] 只能寫一個，而且要放在回合最後".into());
+                let mut inside = String::new();
+                loop {
+                    match it.next().ok_or("「[」後面少了「]」")? {
+                        ']' => break,
+                        c => inside.push(c),
+                    }
                 }
-                if combo.is_empty() {
+                if it.peek().is_some_and(|&c| c != '[') {
+                    return Err("[ ] 要放在回合最後".into());
+                }
+                if inside.is_empty() {
                     return Err("[ ] 裡要寫指令卡組合，例如 [BBB]".into());
                 }
-                out.combo = Combo::try_from(combo.to_string())?;
+                if inside.eq_ignore_ascii_case("s") {
+                    if out.np_servant {
+                        return Err("[S] 只能寫一個".into());
+                    }
+                    out.np_servant = true;
+                } else {
+                    if !out.combo.is_empty() {
+                        return Err("指令卡組合只能寫一個，例如 [BBB>BAQ]".into());
+                    }
+                    out.combo = Combo::try_from(inside)?;
+                }
             }
             'o' => return Err("不支援使用令咒".into()),
             _ => return Err(format!("看不懂「{c}」")),
@@ -268,6 +289,19 @@ mod tests {
             println!("{bad}: {e}");
         }
         assert!(Script::parse("a[Ct]").unwrap_err().msg.contains("指令卡組合「Ct」"));
+    }
+
+    #[test]
+    fn np_servant_round_trips() {
+        for (text, shown) in [("a4[S]", "a4[S]"), ("4[s][bbb>baq],5", "4[BBB>BAQ][S],5"), ("n14[BBB][S]", "n14[BBB][S]"), ("[S]", "0[S]")] {
+            let s = Script::parse(text).unwrap();
+            assert!(s.turn(0, 0).np_servant && !s.turn(0, 1).np_servant);
+            assert_eq!(s.to_string(), shown);
+            assert_eq!(Script::parse(shown).unwrap(), s);
+        }
+        for bad in ["4[S][S]", "[S]4", "4[S", "4[SS]", "4[S][BBB][AAA]", "4[BBB]S"] {
+            assert!(Script::parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

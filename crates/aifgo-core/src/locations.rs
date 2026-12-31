@@ -55,6 +55,24 @@ pub const RECOVERY_NAMES: Region = rg(880, 220, 400, 927);
 /// 使用道具的確認視窗：第一行文字，以及右側的按鈕。
 pub const RECOVERY_CONFIRM: Region = rg(780, 370, 720, 130);
 pub const RECOVERY_OK: Region = rg(1420, 1060, 520, 130);
+/// 不會隨清單捲動的標題與說明。
+pub const RECOVERY_TITLE: Region = rg(900, 68, 760, 124);
+/// 名稱的中心在這個高度內，整列才會完整露出。
+pub const RECOVERY_VISIBLE: std::ops::Range<i32> = 266..950;
+pub const RECOVERY_SWIPE: (Point, Point) = (pt(1200, 880), pt(1200, 480));
+/// 有數量滑桿的確認視窗：標題、果實名稱、「の果実の消費数：」與兩個按鈕。
+pub const FRUIT_TITLE: Region = rg(952, 100, 656, 80);
+pub const FRUIT_NAME: Region = rg(880, 220, 400, 110);
+pub const FRUIT_COUNT: Region = rg(1040, 690, 500, 96);
+pub const FRUIT_OK: Region = rg(1420, 1100, 520, 140);
+pub const FRUIT_CANCEL: Region = rg(660, 1100, 440, 140);
+/// 由「消費数：」的位置推算一位數與後面的「個」。兩位數的間隔不同，不會符合。
+pub fn fruit_digit(label: Region) -> Region {
+    rg(label.x + 442, label.y + 2, 40, 56).pad(4)
+}
+pub fn fruit_unit(label: Region) -> Region {
+    rg(label.x + 482, label.y, 56, 60).pad(4)
+}
 pub const INVENTORY_FULL: Region = rg(1000, 860, 560, 190);
 pub const OUT_OF_PODS: Region = rg(1168, 1088, 219, 72);
 pub const INTERLUDE_END: Region = rg(765, 1080, 230, 90);
@@ -151,6 +169,18 @@ pub fn np_box(i: usize) -> Region {
 }
 pub const CARDS_BACK: Region = rg(2260, 1315, 300, 125);
 pub const COMMAND_SPELL: Point = pt(2120, 160);
+
+/// 卡片上的臉部，避開上方的狀態圖示與下方的顏色文字。
+fn face(left: i32, top: i32) -> Region {
+    rg(left + 54, top + 26, 180, 138)
+}
+pub fn card_face(i: usize) -> Region {
+    face([104, 616, 1126, 1642, 2162][i], 816)
+}
+/// 寶具 2 沒有實機畫面，取左右兩張的中間。
+pub fn np_face(i: usize) -> Region {
+    face([672, 1134, 1596][i], 216)
+}
 
 pub fn card_type(i: usize) -> Region {
     rg(512 * i as i32, 1060, 512, 200)

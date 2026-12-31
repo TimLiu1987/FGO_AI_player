@@ -9,7 +9,7 @@ interface DeviceStatus {
   control_error: string | null;
   preview: string;
 }
-interface Stats { runs: number; max_runs: number; wave: number; turn: number; apples: number }
+interface Stats { runs: number; max_runs: number; wave: number; turn: number; apples: string }
 interface Finished { message: string; runs: number | null; profile: string | null }
 interface Watch { wave: number; turn: number; when: "before_skills" | "before_attack"; instruction: string; said: number | null }
 interface Spoken { start: number; end: number; text: string; edited: boolean }
@@ -21,7 +21,7 @@ interface Step {
   text: string;
 }
 /** 波與回合從 0 起算。 */
-interface TurnCards { wave: number; turn: number; combo: string }
+interface TurnCards { wave: number; turn: number; combo: string; np_servant: boolean }
 /** 波與回合從 1 起算，0 代表全部。 */
 interface CardRule { wave: number; turn: number; combo: string; said: number }
 interface Lesson { steps: Step[]; spoken: Spoken[]; skipped: number[]; cards: TurnCards[] }
@@ -53,6 +53,7 @@ interface Profile {
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const form = $<HTMLFormElement>("settings");
 const checkBtn = $<HTMLButtonElement>("check");
+const startBtn = $<HTMLButtonElement>("start");
 const stopBtn = $<HTMLButtonElement>("stop");
 const device = $("device");
 const screen = $("screen");
@@ -69,14 +70,25 @@ const defaults = {
   color_order: "BAQ",
   skip_story: false,
   dry_run: false,
-  use_apples: false,
+  use_copper: false,
+  copper_apples: 3,
+  unlimited_copper: false,
+  use_blue: false,
+  blue_apples: 3,
+  unlimited_blue: false,
+  use_silver: false,
+  silver_apples: 3,
+  unlimited_silver: false,
+  use_gold: false,
   gold_apples: 3,
+  unlimited_gold: false,
   profile: "",
   ai_provider: "",
   ai_url: "http://127.0.0.1:1234/v1",
   ai_model: "",
 };
 type Settings = typeof defaults;
+const FRUITS = ["copper", "blue", "silver", "gold"] as const;
 
 function field(name: keyof Settings) {
   return form.elements.namedItem(name) as HTMLInputElement;
@@ -91,36 +103,60 @@ function read(): Settings {
     color_order: field("color_order").value.toUpperCase(),
     skip_story: field("skip_story").checked,
     dry_run: field("dry_run").checked,
-    use_apples: field("use_apples").checked,
+    use_copper: field("use_copper").checked,
+    copper_apples: field("copper_apples").valueAsNumber,
+    unlimited_copper: field("unlimited_copper").checked,
+    use_blue: field("use_blue").checked,
+    blue_apples: field("blue_apples").valueAsNumber,
+    unlimited_blue: field("unlimited_blue").checked,
+    use_silver: field("use_silver").checked,
+    silver_apples: field("silver_apples").valueAsNumber,
+    unlimited_silver: field("unlimited_silver").checked,
+    use_gold: field("use_gold").checked,
     gold_apples: field("gold_apples").valueAsNumber,
+    unlimited_gold: field("unlimited_gold").checked,
     profile: field("profile").value,
     ai_provider: field("ai_provider").value,
     ai_url: field("ai_url").value.trim(),
-    ai_model: field("ai_model").value.trim(),
+    ai_model: (modelBox.value === CUSTOM ? customBox : modelBox).value.trim(),
   };
 }
 
 function load() {
-  let saved: Partial<Settings> = {};
+  // use_apples 是只有金蘋果時的舊設定
+  let saved: Partial<Settings> & { use_apples?: boolean } = {};
   try {
     saved = JSON.parse(localStorage.getItem(STORE) ?? "{}");
   } catch {
     // 設定損毀時使用預設值
   }
-  const s = { ...defaults, ...saved };
-  for (const k of ["serial", "max_runs", "gold_apples", "support", "script", "color_order", "ai_provider", "ai_url", "ai_model"] as const) field(k).value = String(s[k]);
+  const s = { ...defaults, use_gold: saved.use_apples ?? false, ...saved };
+  for (const k of ["serial", "max_runs", "support", "script", "color_order", "ai_provider", "ai_url"] as const) field(k).value = String(s[k]);
+  showModels(s.ai_model);
   field("skip_story").checked = s.skip_story;
   field("dry_run").checked = s.dry_run;
-  field("use_apples").checked = s.use_apples;
-  showApples();
+  for (const f of FRUITS) {
+    field(`use_${f}`).checked = s[`use_${f}`];
+    field(`${f}_apples`).value = String(s[`${f}_apples`]);
+    // 舊設定沒有這一項；只有明確存過 true 才是不限
+    field(`unlimited_${f}`).checked = s[`unlimited_${f}`] === true;
+  }
+  showFruits();
   return s;
 }
 
-/** 沒勾選時隱藏數量；看不到的欄位不可留下無效的值，否則會擋住「開始」。 */
-function showApples() {
-  const count = field("gold_apples");
-  $("apples").hidden = !field("use_apples").checked;
-  if ($("apples").hidden && !count.validity.valid) count.value = String(defaults.gold_apples);
+/** 沒勾選時隱藏數量，不限時停用數量；不能改的欄位不可留下無效的值，否則會擋住「開始」。 */
+function showFruits() {
+  for (const f of FRUITS) {
+    const count = field(`${f}_apples`);
+    const hidden = !field(`use_${f}`).checked;
+    const unlimited = field(`unlimited_${f}`).checked;
+    $(`${f}-count`).hidden = hidden;
+    count.disabled = unlimited;
+    // 停用的欄位 validity 一律有效，所以另外檢查有沒有數字
+    if (unlimited && !count.value) count.value = String(defaults[`${f}_apples`]);
+    if (hidden && !count.validity.valid) count.value = String(defaults[`${f}_apples`]);
+  }
 }
 
 function save() {
@@ -155,6 +191,8 @@ function setRunning(running: boolean) {
     if (el !== stopBtn) (el as HTMLInputElement).disabled = running;
   }
   stopBtn.disabled = !running;
+  // 重新啟用欄位後，不限的數量欄要維持停用
+  if (!running) showFruits();
 }
 
 /** 回傳可用的伺服器；無法開始時為 null。 */
@@ -201,35 +239,139 @@ function setAiStatus(message: string, bad = false) {
   aiStatus.classList.toggle("bad", bad);
 }
 
+/** 顯示一項工作的進度。回傳的函式用來更新結果；之後有別的工作時就不再顯示。 */
+let task = 0;
+function aiTask(message: string) {
+  const mine = ++task;
+  setAiStatus(message);
+  return (result: string, bad = false) => {
+    if (mine === task) setAiStatus(result, bad);
+  };
+}
+
+interface Model { id: string; vision: boolean }
+interface Vision { result: "yes" | "no" | "failed"; reason?: string }
+
+const CUSTOM = "__custom__";
+const VISION_STORE = "aifgo.vision";
+const modelBox = form.elements.namedItem("ai_model") as HTMLSelectElement;
+const customBox = input("ai_custom");
+/** 目前供應商的清單；還沒讀取時是空的。 */
+let models: Model[] = [];
+/** 換供應商或網址後加一，較晚回來的舊清單就不採用。 */
+let listing = 0;
+
+const visionKey = (model: string) => {
+  const { ai_provider, ai_url } = read();
+  return JSON.stringify([ai_provider, ai_provider === "local" ? ai_url.replace(/\/+$/, "") : "", model]);
+};
+/** 實測過能不能看圖的模型。 */
+function tested(): Record<string, boolean> {
+  try {
+    return JSON.parse(localStorage.getItem(VISION_STORE) ?? "{}") ?? {};
+  } catch {
+    return {};
+  }
+}
+
+/** 重畫選單。清單裡沒有的模型也會列出並保持選取；還不知道能不能看圖時不放進任何一組。 */
+function showModels(selected = read().ai_model, custom = modelBox.value === CUSTOM) {
+  const listed = new Map(models.map((m) => [m.id, m.vision]));
+  const known = tested();
+  const ids = [...listed.keys()];
+  if (selected && !custom && !listed.has(selected)) ids.unshift(selected);
+  const options = (vision?: boolean) =>
+    ids.filter((id) => (known[visionKey(id)] ?? listed.get(id)) === vision).map((id) => new Option(id, id));
+  const group = (label: string, own: Node[]) => (own.length ? [el("optgroup", { label }, ...own)] : []);
+  modelBox.replaceChildren(
+    new Option("請選擇模型", ""),
+    ...options(),
+    ...group("可以看圖", options(true)),
+    ...group("不能看圖（只能整理說明）", options(false)),
+    new Option("自行輸入…", CUSTOM),
+  );
+  modelBox.value = custom ? CUSTOM : selected;
+  customBox.hidden = !custom;
+}
+
+async function loadModels(prefix = "") {
+  const ai = aiConfig();
+  if (!ai) return;
+  const mine = ++listing;
+  const say = aiTask(`${prefix}讀取清單中…`);
+  try {
+    const found = await invoke<Model[]>("list_models", { ai });
+    if (mine !== listing) return;
+    models = found;
+    showModels();
+    say(`連線正常，共 ${models.length} 個模型${read().ai_model ? "" : "，請選擇模型"}`);
+  } catch (e) {
+    if (mine === listing) say(`${prefix}${e}`, true);
+  }
+}
+
+/** 傳一張色塊圖測試目前的模型，並記住結果。 */
+async function testModel() {
+  const ai = aiConfig();
+  if (!ai?.model) return;
+  const key = visionKey(ai.model);
+  const say = aiTask(`正在測試「${ai.model}」能不能看圖…`);
+  const v = await invoke<Vision>("test_vision", { ai }).catch((e): Vision => ({ result: "failed", reason: String(e) }));
+  if (v.result === "failed") return say(`無法測試「${ai.model}」能不能看圖，出發前會再測一次：${v.reason}`, true);
+  localStorage.setItem(VISION_STORE, JSON.stringify({ ...tested(), [key]: v.result === "yes" }));
+  const { ai_model } = read();
+  // 自行輸入的模型測試完就放進選單；已經改選別的則只更新分組
+  if (visionKey(ai_model) === key) showModels(ai_model, false);
+  else showModels();
+  if (v.result === "yes") say(`「${ai.model}」可以看圖`);
+  else say(`「${ai.model}」不能看圖，只能用來整理說明（${v.reason}）`, true);
+}
+
 field("ai_provider").addEventListener("change", () => {
-  field("ai_model").value = read().ai_provider === "claude" ? "claude-opus-5-6" : "";
-  $("models").replaceChildren();
+  const { ai_provider } = read();
+  listing++;
+  models = [];
+  customBox.value = "";
   input("ai_key").value = "";
+  showModels(ai_provider === "claude" ? "claude-opus-5-6" : "", false);
   showAiFields();
   save();
+  aiTask("");
+  void loadModels();
+});
+field("ai_url").addEventListener("change", () => {
+  listing++;
+  models = [];
+  showModels();
+  aiTask("網址已更改，請按「讀取清單」");
+});
+modelBox.addEventListener("change", () => {
+  const custom = modelBox.value === CUSTOM;
+  customBox.hidden = !custom;
+  aiTask("");
+  if (custom) customBox.focus();
+  else void testModel();
+});
+customBox.addEventListener("change", () => {
+  aiTask("");
+  void testModel();
 });
 $("save-key").addEventListener("click", async () => {
   const key = input("ai_key");
+  const provider = read().ai_provider;
+  const value = key.value;
   try {
-    await invoke("set_ai_key", { provider: read().ai_provider, key: key.value });
-    setAiStatus(key.value ? "已存到系統鑰匙圈" : "已清除 API key");
+    await invoke("set_ai_key", { provider, key: value });
+    // 等待時換過供應商，就不動新供應商的欄位
+    if (read().ai_provider !== provider) return;
     key.value = "";
+    if (value) await loadModels("已存到系統鑰匙圈。");
+    else aiTask("已清除 API key");
   } catch (e) {
-    setAiStatus(String(e), true);
+    aiTask("")(String(e), true);
   }
 });
-$("load-models").addEventListener("click", async () => {
-  setAiStatus("連線中…");
-  try {
-    const models = await invoke<string[]>("list_models", { ai: aiConfig() });
-    $("models").replaceChildren(...models.map((m) => new Option(m, m)));
-    if (!read().ai_model && models[0]) field("ai_model").value = models[0];
-    save();
-    setAiStatus(`連線正常，共 ${models.length} 個模型，可在欄位中選擇`);
-  } catch (e) {
-    setAiStatus(String(e), true);
-  }
-});
+$("load-models").addEventListener("click", () => void loadModels());
 
 // ---- 示範 ----
 
@@ -383,7 +525,7 @@ function showOutline(name: string, p: Profile) {
       ...same,
       confirmed,
       skipped: [...skipped],
-      cards: cards.filter((c) => c.combo).map((c) => ({ ...c })),
+      cards: cards.filter((c) => c.combo || c.np_servant).map((c) => ({ ...c })),
       spoken: spoken.filter(written).map((s) => ({ ...s })),
       watch: watch.filter(written).map((w) => ({ ...w })),
     };
@@ -485,25 +627,41 @@ function showOutline(name: string, p: Profile) {
     const starts = times(g + 1).map((t) => t[0]).filter((t) => t > last);
     return last + Math.min(0.1, Math.max(0, Math.min(...starts) - last) / 2);
   };
+  /** 略過或恢復寶具時，更新勾選框能不能用。 */
+  const npChecks: (() => void)[] = [];
   const cardsRow = ([wave, turn]: [number, number], title: string) => {
     let mine = cards.find((c) => c.wave === wave && c.turn === turn);
-    if (!mine) cards.push((mine = { wave, turn, combo: "" }));
+    if (!mine) cards.push((mine = { wave, turn, combo: "", np_servant: false }));
     const c = mine;
     // 不在清單裡的組合照原樣列出，避免存檔時弄丟
     const options = COMBOS.some((o) => o[0] === c.combo) ? COMBOS : [...COMBOS, [c.combo, c.combo] as [string, string]];
+    const same = checkRow("優先選和寶具同一位從者的卡", c.np_servant, (v) => (c.np_servant = v), "這回合沒有寶具");
+    const [box, , none] = Array.from(same.children) as [HTMLInputElement, HTMLElement, HTMLElement];
+    const update = () => {
+      const has = steps.some((s, i) => s.turn?.[0] === wave && s.turn[1] === turn && !skipped.has(i) && s.item !== null && typeof s.item === "object" && "np" in s.item);
+      box.disabled = !has;
+      none.hidden = has;
+    };
+    update();
+    npChecks.push(update);
     return el(
       "div",
       { className: "cards" },
       el("span", { textContent: "指令卡" }),
       choice(`${title}的指令卡`, options, c.combo, (v) => (c.combo = v)),
       el("span", { className: "note", textContent: "寶具也算一張" }),
+      same,
     );
   };
   const sections = groups.map(({ title, steps: own }, g) => {
     const rows = own.map((i): [number, Node] => {
       const { item, text, at } = steps[i];
       if (typeof item !== "object" || !item) return [at, el("p", { className: "step", textContent: text })];
-      const set = (v: boolean) => (v ? skipped.delete(i) : skipped.add(i));
+      const set = (v: boolean) => {
+        if (v) skipped.delete(i);
+        else skipped.add(i);
+        npChecks.forEach((update) => update());
+      };
       const row = checkRow(text, !skipped.has(i), set, p.repeated.includes(i) ? "可能是重複點擊" : "");
       row.classList.add("op");
       return [at, row];
@@ -684,7 +842,9 @@ async function applyRules(name: string, rules: Rules) {
   }
 }
 
-field("profile").addEventListener("change", () => void showProfile());
+/** 切換打法後載入內容的進度。 */
+let shown: Promise<void> = Promise.resolve();
+field("profile").addEventListener("change", () => (shown = showProfile()));
 $("teach").addEventListener("click", () => {
   $("teach-form").hidden = !$("teach-form").hidden;
   if (!$("teach-form").hidden) input("demo_name").focus();
@@ -726,7 +886,7 @@ $("remove").addEventListener("click", async () => {
 
 checkBtn.addEventListener("click", check);
 form.addEventListener("change", async (e) => {
-  showApples();
+  showFruits();
   save();
   const target = (e.target as HTMLInputElement).name;
   const name = read().profile;
@@ -750,22 +910,44 @@ form.addEventListener("submit", async (e) => {
   e.preventDefault();
   setRunning(true);
   await flush();
+  // 剛切換打法時，等左側換成新打法的腳本
+  await shown;
   if (!outlineSaved) {
     addLog("大綱還沒儲存成功，請先修正再開始");
     return setRunning(false);
   }
-  const { serial, profile, max_runs, support, script, color_order, skip_story, dry_run, use_apples, gold_apples } = read();
+  const { serial, profile, max_runs, support, script, color_order, skip_story, dry_run, ...rest } = read();
   const server = await check();
   if (!server) return setRunning(false);
   // check() 會重新啟用檢查按鈕
   setRunning(true);
   try {
-    const config = { server, max_runs, support, script, color_order, skip_story, dry_run, gold_apples: use_apples ? gold_apples : 0 };
+    const limit = (f: (typeof FRUITS)[number]) => (rest[`unlimited_${f}`] ? "unlimited" : rest[`${f}_apples`]);
+    const apples = Object.fromEntries(FRUITS.map((f) => [`${f}_apples`, rest[`use_${f}`] ? limit(f) : 0]));
+    const config = { server, max_runs, support, script, color_order, skip_story, dry_run, ...apples };
     await invoke("start", { serial, config, profile: profile || null, ai: aiConfig() });
     addLog(dry_run ? "開始試跑" : `開始刷關，共 ${max_runs} 場`);
   } catch (err) {
     addLog(String(err));
     setRunning(false);
+  }
+});
+// 「開始」不是 submit 按鈕，所以在欄位按 Enter 不會送出表單
+startBtn.addEventListener("click", () => form.requestSubmit());
+document.addEventListener("keydown", (e) => {
+  // WebKit 結束組字的那次 Enter，isComposing 可能是 false，但 keyCode 是 229
+  if (e.key !== "Enter" || e.isComposing || e.keyCode === 229) return;
+  const active = document.activeElement;
+  if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) {
+    e.preventDefault();
+    if (e.repeat || startBtn.disabled) return;
+    // 先離開欄位觸發 change 存檔；開始後欄位會停用，就來不及了
+    if (active instanceof HTMLElement) active.blur();
+    form.requestSubmit();
+  } else if (active instanceof HTMLInputElement && active.type !== "checkbox" && form.contains(active)) {
+    // 單行欄位按 Enter 代表輸入完成
+    e.preventDefault();
+    active.blur();
   }
 });
 stopBtn.addEventListener("click", () => {
@@ -777,7 +959,7 @@ void listen<string>("log", (e) => addLog(e.payload));
 void listen<string | null>("screen", (e) => (screen.textContent = e.payload ?? "等待畫面…"));
 void listen<string>("frame", (e) => showFrame(e.payload));
 void listen<Stats>("stats", ({ payload: s }) => {
-  progress.textContent = `${s.runs} / ${s.max_runs} 場` + (s.wave ? `，第 ${s.wave} 波第 ${s.turn} 回合` : "") + (s.apples ? `，已用 ${s.apples} 顆金蘋果` : "");
+  progress.textContent = `${s.runs} / ${s.max_runs} 場` + (s.wave ? `，第 ${s.wave} 波第 ${s.turn} 回合` : "") + (s.apples ? `，已用 ${s.apples}` : "");
 });
 void listen<Finished>("finished", async ({ payload: f }) => {
   setRunning(false);

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use aifgo_ai::{AiConfig, Provider};
+use aifgo_ai::{AiConfig, Model, Provider, Vision};
 use aifgo_core::adb::{find_adb, AdbDevice, AdbTouches};
 use aifgo_core::lesson::Watch;
 use aifgo_core::profile::Outline;
@@ -132,14 +132,17 @@ fn start(
     ai: Option<AiConfig>,
 ) -> Result<(), String> {
     let profile = profile.map(|n| Profile::load(&profile_path(&app, &n)?)).transpose()?;
-    // 只有注意事項需要 AI
-    let needs_ai = profile.as_ref().is_some_and(|p| !p.watch.is_empty());
-    let ai = ai.filter(|_| needs_ai).map(|a| aifgo_ai::connect(with_key(a)?)).transpose()?;
     spawn_job(app, job, move |app, cancel| {
         let fail = |message: String| Finished { message, ..Default::default() };
         let dev = match find_adb().and_then(|adb| AdbDevice::connect(adb, &serial)) {
             Ok(d) => d,
             Err(e) => return fail(e.to_string()),
+        };
+        // 只有注意事項需要 AI；在任何點擊之前確認它能看圖
+        let log = |m| drop(app.emit("log", m));
+        let ai = match aifgo_ai::ready(profile.as_ref(), || ai.map(with_key).transpose(), &cancel, log) {
+            Ok(ai) => ai,
+            Err(e) => return fail(e),
         };
         let clock = Box::new(SystemClock::default());
         match Runner::new(Box::new(dev), clock, config, profile, cancel, Box::new(event_sink(app))) {
@@ -308,8 +311,14 @@ fn set_ai_key(provider: Provider, key: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn list_models(ai: AiConfig) -> Result<Vec<String>, String> {
+async fn list_models(ai: AiConfig) -> Result<Vec<Model>, String> {
     tauri::async_runtime::spawn_blocking(move || aifgo_ai::list_models(&with_key(ai)?)).await.map_err(|e| e.to_string())?
+}
+
+/// 傳一張色塊圖，確認模型能不能看圖。
+#[tauri::command]
+async fn test_vision(ai: AiConfig) -> Result<Vision, String> {
+    tauri::async_runtime::spawn_blocking(move || Ok(aifgo_ai::test_vision(with_key(ai)?))).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -335,7 +344,8 @@ fn main() {
             interpret,
             apply_rules,
             set_ai_key,
-            list_models
+            list_models,
+            test_vision
         ])
         .run(tauri::generate_context!())
         .expect("無法啟動 AiFGO");

@@ -30,6 +30,7 @@ dependencies = [
  "aifgo-core",
  "anthropic",
  "base64 0.22.1",
+ "image",
  "keyring",
  "serde",
  "serde_json",

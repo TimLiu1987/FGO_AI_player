@@ -1,5 +1,6 @@
 //! 使用者自選的 AI：Claude、Gemini，或任何 OpenAI 相容端點（LM Studio、Ollama 等）。
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use aifgo_core::ai::{Ai, Ask};
@@ -12,10 +13,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 mod keys;
+mod vision;
 pub use keys::{load_key, save_key};
+pub use vision::{ready, test_vision, Vision};
 
 /// 本地模型可能要先載入，所以給得比較寬。
 const TIMEOUT: Duration = Duration::from_secs(180);
+/// 補充查詢只是輔助，不可拖慢讀取清單。
+const EXTRA_TIMEOUT: Duration = Duration::from_secs(3);
 const GEMINI: &str = "https://generativelanguage.googleapis.com/v1beta";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,46 +62,152 @@ impl AiConfig {
 }
 
 pub fn connect(cfg: AiConfig) -> Result<Box<dyn Ai>, String> {
-    cfg.check()?;
-    if cfg.model.trim().is_empty() {
-        return Err("請選擇 AI 模型".into());
-    }
-    Ok(match cfg.provider {
-        Provider::Claude => Box::new(Claude::new(claude_client(&cfg)?, cfg.model)?),
-        Provider::Gemini | Provider::Local => Box::new(Http(cfg)),
-    })
+    Ok(Box::new(Client::new(cfg)?))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Model {
+    pub id: String,
+    /// 能不能看圖。供應商沒有明說時是推測，以 [`test_vision`] 的結果為準。
+    pub vision: bool,
 }
 
 /// 列出這把 key 或這個端點可用的模型，同時當作連線測試。
-pub fn list_models(cfg: &AiConfig) -> Result<Vec<String>, String> {
+pub fn list_models(cfg: &AiConfig) -> Result<Vec<Model>, String> {
     cfg.check()?;
-    let ids = |v: &Value, list: &str, id: &str| -> Vec<String> {
-        v[list].as_array().into_iter().flatten().filter_map(|m| m[id].as_str().map(String::from)).collect()
-    };
     match cfg.provider {
-        Provider::Claude => {
-            let client = claude_client(cfg)?;
-            let page = runtime()?.block_on(async move { client.models().list(anthropic::types::models::ModelListParams::new()).await }).map_err(|e| e.to_string())?;
-            Ok(page.data.into_iter().map(|m| m.id).collect())
-        }
+        Provider::Claude => claude_models(&claude_client(cfg)?),
         Provider::Gemini => {
-            let v = get(&format!("{GEMINI}/models?pageSize=200"), "x-goog-api-key", &cfg.key)?;
-            let usable = |m: &Value| {
-                m["supportedGenerationMethods"].as_array().is_some_and(|a| a.iter().any(|x| x == "generateContent"))
-            };
-            Ok(v["models"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|m| usable(m))
-                .filter_map(|m| m["name"].as_str())
-                .map(|n| n.trim_start_matches("models/").to_string())
-                .collect())
+            let v = get(&format!("{GEMINI}/models?pageSize=1000"), "x-goog-api-key", &cfg.key).map_err(|f| f.message)?;
+            Ok(gemini_models(&v))
         }
         Provider::Local => {
-            let v = get(&format!("{}/models", cfg.base()), "authorization", &bearer(&cfg.key))?;
-            Ok(ids(&v, "data", "id").into_iter().filter(|m| !m.contains("embed")).collect())
+            let v = get(&format!("{}/models", cfg.base()), "authorization", &bearer(&cfg.key)).map_err(|f| f.message)?;
+            let ids: Vec<&str> = items(&v["data"]).filter_map(|m| m["id"].as_str()).filter(|m| !m.contains("embed")).collect();
+            let sees = local_vision(cfg, &ids);
+            Ok(ids.iter().map(|&id| Model { id: id.into(), vision: sees.get(id) == Some(&true) }).collect())
         }
+    }
+}
+
+fn items(v: &Value) -> impl Iterator<Item = &Value> {
+    v.as_array().into_iter().flatten()
+}
+
+fn claude_models(client: &anthropic::Client) -> Result<Vec<Model>, String> {
+    // 預設一頁只有 20 筆，1000 是上限
+    let params = anthropic::types::models::ModelListParams::new().limit(1000);
+    let page = runtime()?.block_on(async { client.models().list(params).await }).map_err(|e| e.to_string())?;
+    let sees = |m: &anthropic::types::models::ModelInfo| m.capabilities.as_ref().is_none_or(|c| c.image_input.supported);
+    Ok(page.data.into_iter().map(|m| Model { vision: sees(&m), id: m.id }).collect())
+}
+
+/// Gemini 的清單沒有輸入類型，只能從名稱判斷。
+fn gemini_models(v: &Value) -> Vec<Model> {
+    // 產生語音、圖片、影片、音樂，或即時對話、嵌入、操作電腦等專用模型，兩種用途都不適合
+    const SPECIAL: [&str; 12] =
+        ["tts", "image", "imagen", "audio", "live", "embedding", "veo", "lyria", "aqa", "banana", "computer", "robotics"];
+    items(&v["models"])
+        .filter(|m| items(&m["supportedGenerationMethods"]).any(|x| x == "generateContent"))
+        .filter_map(|m| m["name"].as_str())
+        .map(|n| n.trim_start_matches("models/"))
+        .filter(|n| !n.split('-').any(|part| SPECIAL.contains(&part)))
+        .map(|n| Model { id: n.into(), vision: n.starts_with("gemini-") })
+        .collect()
+}
+
+/// 向 LM Studio 或 Ollama 查哪些模型能看圖。OpenAI 相容的清單沒有這項資訊；查不到就不列入。
+fn local_vision(cfg: &AiConfig, ids: &[&str]) -> HashMap<String, bool> {
+    let root = cfg.base().trim_end_matches("/v1");
+    let auth = bearer(&cfg.key);
+    // 不跟隨轉址，只連使用者填的主機
+    let http: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(EXTRA_TIMEOUT))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let get = |path: &str| read(http.get(format!("{root}{path}")).header("authorization", &auth).call()).unwrap_or_default();
+    let mut found = HashMap::new();
+
+    for m in items(&get("/api/v1/models")["models"]) {
+        let Some(vision) = m["capabilities"]["vision"].as_bool() else { continue };
+        // 已載入的模型可能用另一個名稱
+        let loaded = items(&m["loaded_instances"]).filter_map(|i| i["id"].as_str());
+        found.extend(m["key"].as_str().into_iter().chain(loaded).map(|id| (id.to_string(), vision)));
+    }
+    if !found.is_empty() {
+        return found;
+    }
+    for m in items(&get("/api/v0/models")["data"]) {
+        if let (Some(id), Some(kind)) = (m["id"].as_str(), m["type"].as_str()) {
+            found.insert(id.into(), kind == "vlm");
+        }
+    }
+    // 先確認是 Ollama，才逐一詢問
+    if !found.is_empty() || !get("/api/version")["version"].is_string() {
+        return found;
+    }
+    for &id in ids {
+        let reply = http.post(format!("{root}/api/show")).header("authorization", &auth).send_json(json!({ "model": id }));
+        match read(reply) {
+            Ok(v) => drop(found.insert(id.into(), items(&v["capabilities"]).any(|c| c == "vision"))),
+            Err(Failure { status: None, .. }) => break,
+            Err(_) => {}
+        }
+    }
+    found
+}
+
+/// 沒有得到回覆的原因。
+struct Failure {
+    /// 連線失敗或回覆不完整時為 `None`。
+    status: Option<u16>,
+    message: String,
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self { status: None, message }
+    }
+}
+
+/// 整理說明、刷關與看圖測試都走這裡。
+enum Client {
+    Claude(Claude),
+    Http(AiConfig),
+}
+
+impl Client {
+    fn new(cfg: AiConfig) -> Result<Self, String> {
+        cfg.check()?;
+        if cfg.model.trim().is_empty() {
+            return Err("請選擇 AI 模型".into());
+        }
+        Ok(match cfg.provider {
+            Provider::Claude => Self::Claude(Claude::new(claude_client(&cfg)?, cfg.model)?),
+            Provider::Gemini | Provider::Local => Self::Http(cfg),
+        })
+    }
+
+    fn model(&self) -> &str {
+        match self {
+            Self::Claude(c) => &c.model,
+            Self::Http(c) => c.model.trim(),
+        }
+    }
+
+    fn send(&mut self, a: &Ask) -> Result<String, Failure> {
+        match self {
+            Self::Claude(c) => c.send(a),
+            Self::Http(c) => send_http(c, a),
+        }
+    }
+}
+
+impl Ai for Client {
+    fn ask(&mut self, a: &Ask) -> Result<String, String> {
+        self.send(a).map_err(|f| f.message)
     }
 }
 
@@ -108,38 +219,34 @@ fn agent() -> ureq::Agent {
     ureq::Agent::config_builder().timeout_global(Some(TIMEOUT)).http_status_as_error(false).build().into()
 }
 
-fn read(res: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<Value, String> {
+fn read(res: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<Value, Failure> {
     let mut res = res.map_err(|e| format!("無法連線到 AI：{e}"))?;
     let status = res.status();
     let text = res.body_mut().read_to_string().map_err(|e| format!("無法讀取 AI 的回覆：{e}"))?;
     if !status.is_success() {
         let v: Value = serde_json::from_str(&text).unwrap_or_default();
         let detail = v["error"]["message"].as_str().or(v["error"].as_str()).unwrap_or(&text);
-        return Err(format!("AI 回覆錯誤 {}：{}", status.as_u16(), detail.chars().take(300).collect::<String>()));
+        let message = format!("AI 回覆錯誤 {}：{}", status.as_u16(), detail.chars().take(300).collect::<String>());
+        return Err(Failure { status: Some(status.as_u16()), message });
     }
-    serde_json::from_str(&text).map_err(|e| format!("AI 的回覆格式不正確：{e}"))
+    Ok(serde_json::from_str(&text).map_err(|e| format!("AI 的回覆格式不正確：{e}"))?)
 }
 
-fn get(url: &str, header: &str, value: &str) -> Result<Value, String> {
+fn get(url: &str, header: &str, value: &str) -> Result<Value, Failure> {
     read(agent().get(url).header(header, value.trim()).call())
 }
 
 // ---- Gemini 與 OpenAI 相容端點 ----
 
-struct Http(AiConfig);
-
-impl Ai for Http {
-    fn ask(&mut self, a: &Ask) -> Result<String, String> {
-        let c = &self.0;
-        if c.provider == Provider::Gemini {
-            let url = format!("{GEMINI}/models/{}:generateContent", c.model.trim());
-            gemini_text(&read(agent().post(&url).header("x-goog-api-key", c.key.trim()).send_json(gemini_body(a)))?)
-        } else {
-            let url = format!("{}/chat/completions", c.base());
-            let body = local_body(a, c.model.trim());
-            local_text(&read(agent().post(&url).header("authorization", bearer(&c.key)).send_json(body))?)
-        }
-    }
+fn send_http(c: &AiConfig, a: &Ask) -> Result<String, Failure> {
+    Ok(if c.provider == Provider::Gemini {
+        let url = format!("{GEMINI}/models/{}:generateContent", c.model.trim());
+        gemini_text(&read(agent().post(&url).header("x-goog-api-key", c.key.trim()).send_json(gemini_body(a)))?)?
+    } else {
+        let url = format!("{}/chat/completions", c.base());
+        let body = local_body(a, c.model.trim());
+        local_text(&read(agent().post(&url).header("authorization", bearer(&c.key)).send_json(body))?)?
+    })
 }
 
 fn gemini_body(a: &Ask) -> Value {
@@ -219,10 +326,8 @@ impl Claude {
     fn new(client: anthropic::Client, model: String) -> Result<Self, String> {
         Ok(Self { client, model: model.trim().into(), rt: runtime()? })
     }
-}
 
-impl Ai for Claude {
-    fn ask(&mut self, a: &Ask) -> Result<String, String> {
+    fn send(&mut self, a: &Ask) -> Result<String, Failure> {
         let mut content = vec![];
         if let Some(img) = a.image {
             content.push(BetaImageBlockParam::from_bytes(img, BetaBase64ImageSourceMediaType::Jpeg).into());
@@ -238,10 +343,69 @@ impl Ai for Claude {
         let reply = self
             .rt
             .block_on(async { self.client.beta().messages().create(params).await })
-            .map_err(|e| format!("Claude 回覆錯誤：{e}"))?;
+            .map_err(|e| Failure {
+                status: e.status().map(|s| s.as_u16()),
+                message: format!("Claude 回覆錯誤：{e}"),
+            })?;
         match reply.stop_reason {
             Some(BetaStopReason::EndTurn) => Ok(reply.text()),
-            r => Err(format!("AI 沒有完整回覆（{r:?}）")),
+            r => Err(format!("AI 沒有完整回覆（{r:?}）").into()),
+        }
+    }
+}
+
+/// 測試用的本機假伺服器。
+#[cfg(test)]
+mod fake {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    pub struct Server {
+        url: String,
+        paths: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Server {
+        pub fn start(reply: impl Fn(&str, &Value) -> (u16, Value) + Send + 'static) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/v1", listener.local_addr().unwrap());
+            let paths = Arc::new(Mutex::new(vec![]));
+            let seen = paths.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut head = vec![];
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                        head.push(line.to_lowercase());
+                    }
+                    let Some(path) = head.first().and_then(|l| l.split(' ').nth(1)) else { continue };
+                    let length = head.iter().find_map(|l| l.strip_prefix("content-length:")).map_or(0, |n| n.trim().parse().unwrap());
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).unwrap();
+                    seen.lock().unwrap().push(path.to_string());
+                    let (status, v) = reply(path, &serde_json::from_slice(&body).unwrap_or_default());
+                    let v = v.to_string();
+                    let _ = write!(stream, "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{v}", v.len());
+                }
+            });
+            Self { url, paths }
+        }
+
+        pub fn config(&self, model: &str) -> AiConfig {
+            AiConfig { provider: Provider::Local, model: model.into(), base_url: self.url.clone(), key: String::new() }
+        }
+
+        pub fn paths(&self) -> Vec<String> {
+            self.paths.lock().unwrap().clone()
         }
     }
 }
@@ -285,7 +449,107 @@ mod tests {
         use anthropic::types::beta::messages::BetaMessage;
         let api = anthropic::transport::mock::MockHttpClient::new();
         api.push_message(BetaMessage::mock("{\"a\":1}"));
-        let mut c = Claude::new(api.client(), "claude-opus-5-6".into()).unwrap();
+        let mut c = Client::Claude(Claude::new(api.client(), "claude-opus-5-6".into()).unwrap());
         assert_eq!(c.ask(&ask()).unwrap(), "{\"a\":1}");
+    }
+
+    fn model(id: &str, vision: bool) -> Model {
+        Model { id: id.into(), vision }
+    }
+
+    #[test]
+    fn claude_models_use_image_capability() {
+        // SDK 會檢查整份回覆，所以每個欄位都要有
+        let caps = |image: bool| {
+            let no = json!({ "supported": false });
+            json!({
+                "batch": no, "citations": no, "code_execution": no, "structured_outputs": no, "pdf_input": no,
+                "image_input": { "supported": image },
+                "context_management": { "supported": false, "clear_thinking_20251015": null, "clear_tool_uses_20250919": null, "compact_20260112": null },
+                "effort": { "supported": false, "high": no, "low": no, "max": no, "medium": no, "xhigh": null },
+                "thinking": { "supported": false, "types": { "adaptive": no, "enabled": no } },
+            })
+        };
+        let info = |id: &str, capabilities: Value| {
+            json!({ "type": "model", "id": id, "display_name": id, "created_at": "2026-01-01T00:00:00Z", "capabilities": capabilities,
+                "deprecated_at": null, "lifecycle": "active", "line": null, "max_input_tokens": null, "max_tokens": null, "retires_at": null })
+        };
+        let api = anthropic::transport::mock::MockHttpClient::new();
+        api.push_json(
+            200,
+            json!({ "has_more": false, "first_id": "a", "last_id": "c", "data": [
+                info("a", caps(true)),
+                info("b", caps(false)),
+                info("c", Value::Null),
+            ] }),
+        );
+        assert_eq!(claude_models(&api.client()).unwrap(), [model("a", true), model("b", false), model("c", true)]);
+        assert!(api.last_request().query_pairs().contains(&("limit".into(), "1000".into())));
+    }
+
+    #[test]
+    fn gemini_models_are_judged_by_name() {
+        let m = |name: &str, method: &str| json!({ "name": format!("models/{name}"), "supportedGenerationMethods": [method] });
+        let v = json!({ "models": [
+            m("gemini-2.5-flash", "generateContent"),
+            m("gemini-2.5-flash-preview-tts", "generateContent"),
+            m("gemma-3-27b-it", "generateContent"),
+            m("gemini-2.5-flash-image", "generateContent"),
+            m("gemini-2.5-flash-native-audio-latest", "generateContent"),
+            m("gemini-3-flash-live-preview", "generateContent"),
+            m("gemini-embedding-001", "generateContent"),
+            m("gemini-old", "embedContent"),
+            // 只比對完整片段
+            m("gemini-9-lively", "generateContent"),
+        ] });
+        assert_eq!(gemini_models(&v), [model("gemini-2.5-flash", true), model("gemma-3-27b-it", false), model("gemini-9-lively", true)]);
+        assert!(gemini_models(&json!({})).is_empty());
+    }
+
+    fn local_models(reply: impl Fn(&str, &Value) -> (u16, Value) + Send + 'static) -> (Vec<Model>, Vec<String>) {
+        let server = fake::Server::start(move |path, body| match path {
+            "/v1/models" => (200, json!({ "data": [{ "id": "a" }, { "id": "b" }, { "id": "text-embed" }] })),
+            _ => reply(path, body),
+        });
+        let models = list_models(&server.config("")).unwrap();
+        (models, server.paths())
+    }
+
+    #[test]
+    fn local_vision_comes_from_lm_studio() {
+        let (models, paths) = local_models(|_, _| {
+            (200, json!({ "models": [
+                { "key": "b", "capabilities": { "vision": false } },
+                { "key": "other", "capabilities": { "vision": true }, "loaded_instances": [{ "id": "a" }] },
+            ] }))
+        });
+        assert_eq!(models, [model("a", true), model("b", false)]);
+        assert_eq!(paths, ["/v1/models", "/api/v1/models"]);
+
+        // 舊版；LM Studio 對不認得的路徑會回 200 和錯誤訊息
+        let (models, paths) = local_models(|path, _| match path {
+            "/api/v0/models" => (200, json!({ "data": [{ "id": "a", "type": "llm" }, { "id": "b", "type": "vlm" }] })),
+            _ => (200, json!({ "error": "Unexpected endpoint" })),
+        });
+        assert_eq!(models, [model("a", false), model("b", true)]);
+        assert_eq!(paths.len(), 3);
+    }
+
+    #[test]
+    fn local_vision_comes_from_ollama() {
+        let (models, paths) = local_models(|path, body| match path {
+            "/api/version" => (200, json!({ "version": "0.12.0" })),
+            "/api/show" if body["model"] == "b" => (200, json!({ "capabilities": ["completion", "vision"] })),
+            _ => (404, json!({ "error": "not found" })),
+        });
+        assert_eq!(models, [model("a", false), model("b", true)]);
+        assert_eq!(paths.iter().filter(|p| *p == "/api/show").count(), 2);
+    }
+
+    #[test]
+    fn unknown_local_server_still_lists_models() {
+        let (models, paths) = local_models(|_, _| (404, json!({})));
+        assert_eq!(models, [model("a", false), model("b", false)]);
+        assert!(!paths.iter().any(|p| p == "/api/show"));
     }
 }

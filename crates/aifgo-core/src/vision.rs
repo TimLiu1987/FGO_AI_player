@@ -243,7 +243,9 @@ impl<'a> Matcher<'a> {
         }
         let mut dot = 0u64;
         for (a, b) in self.img[y * self.iw + x..].chunks(self.iw).zip(self.tpl.chunks_exact(self.tw)) {
-            dot += a[..self.tw].iter().zip(b).map(|(&p, &q)| p as u32 * q as u32).sum::<u32>() as u64;
+            // 一列最多 1280 × 255²，不會溢位；用 `sum` 的話，開發版的溢位檢查會讓這裡慢好幾倍
+            let row = a[..self.tw].iter().zip(b).fold(0u32, |sum, (&p, &q)| sum.wrapping_add(p as u32 * q as u32));
+            dot += row as u64;
         }
         ((dot as f64 - s * self.t_sum / n) / denom) as f32
     }

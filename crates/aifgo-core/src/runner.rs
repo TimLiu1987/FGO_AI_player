@@ -3,7 +3,7 @@
 //! 安全原則：
 //! - 只在認得的畫面點擊；認不出畫面就等待，逾時停止。
 //! - 敗北對話框有聖晶石選項，偵測到就停止，不點擊。
-//! - 體力不足時預設停止。使用者開啟後只會使用金蘋果，有數量上限；有任何不確定就停止。
+//! - 體力不足時預設停止。使用者可以勾選要用的果實，各有數量上限；有任何不確定就停止。
 //! - 每次出擊前檢查次數上限；前景不是 FGO 就停止。
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::ai::Ai;
 use crate::cards::{self, CardType};
 use crate::device::{Device, DeviceError};
+use crate::faces::Likeness;
 use crate::geom::{Point, Region};
 use crate::lesson::{advise, Advice, Watch, When};
 use crate::locations as loc;
@@ -23,7 +24,7 @@ use crate::profile::{support_rows, Profile};
 use crate::screens::{detect, is_screen, Screen, MIN_SCORE};
 use crate::script::{Action, Script, Turn};
 use crate::stage::StageTracker;
-use crate::templates::{GoldApple, Server, Templates, Tpl};
+use crate::templates::{Fruit, Server, Templates, Tpl};
 use crate::vision::{match_best, Frame};
 
 const FOREGROUND_CHECK_EVERY: Duration = Duration::from_secs(5);
@@ -35,6 +36,7 @@ const SUPPORT_SCROLLS: u32 = 12;
 const SUPPORT_REFRESHES: u32 = 10;
 const REFRESH_COOLDOWN: Duration = Duration::from_secs(11);
 const QUEST_SCROLLS: u32 = 30;
+const FRUIT_SCROLLS: u32 = 8;
 
 pub trait Clock: Send {
     fn now(&self) -> Duration;
@@ -70,6 +72,47 @@ pub enum SupportMode {
     Demo,
 }
 
+/// 一種果實最多用幾顆。JSON 寫成數字或 `"unlimited"`；其他寫法是錯誤。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FruitLimit {
+    Unlimited,
+    /// 0 代表不使用。
+    #[serde(untagged)]
+    Count(u32),
+}
+
+impl Default for FruitLimit {
+    fn default() -> Self {
+        Self::Count(0)
+    }
+}
+
+impl From<u32> for FruitLimit {
+    fn from(n: u32) -> Self {
+        Self::Count(n)
+    }
+}
+
+impl FruitLimit {
+    /// 用了 `used` 顆之後還能用幾顆；不限時為 `None`。
+    fn left(self, used: u32) -> Option<u32> {
+        match self {
+            Self::Unlimited => None,
+            Self::Count(max) => Some(max.saturating_sub(used)),
+        }
+    }
+}
+
+impl std::fmt::Display for FruitLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unlimited => f.write_str("不限"),
+            Self::Count(max) => write!(f, "最多 {max} 顆"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RunConfig {
@@ -81,8 +124,11 @@ pub struct RunConfig {
     pub skip_story: bool,
     /// 試跑：到隊伍確認畫面就停，不出發也不消耗體力。
     pub dry_run: bool,
-    /// 體力不足時最多使用幾顆金蘋果；0 代表不使用。
-    pub gold_apples: u32,
+    /// 體力不足時各種果實最多使用幾顆。
+    pub copper_apples: FruitLimit,
+    pub blue_apples: FruitLimit,
+    pub silver_apples: FruitLimit,
+    pub gold_apples: FruitLimit,
     pub unknown_timeout_secs: u64,
 }
 
@@ -96,8 +142,22 @@ impl Default for RunConfig {
             support: SupportMode::Manual,
             skip_story: false,
             dry_run: false,
-            gold_apples: 0,
+            copper_apples: FruitLimit::default(),
+            blue_apples: FruitLimit::default(),
+            silver_apples: FruitLimit::default(),
+            gold_apples: FruitLimit::default(),
             unknown_timeout_secs: 180,
+        }
+    }
+}
+
+impl RunConfig {
+    fn fruit_limit(&self, f: Fruit) -> FruitLimit {
+        match f {
+            Fruit::Copper => self.copper_apples,
+            Fruit::Blue => self.blue_apples,
+            Fruit::Silver => self.silver_apples,
+            Fruit::Gold => self.gold_apples,
         }
     }
 }
@@ -108,9 +168,9 @@ pub enum StopReason {
     Cancelled,
     RunLimit,
     DryRun,
-    /// 體力不足，而且沒有開啟使用金蘋果。
+    /// 體力不足，而且沒有勾選任何果實。
     ApEmpty,
-    /// 體力不足，開啟了金蘋果但不能再用。
+    /// 體力不足，勾選的果實都不能用。
     NoApple(String),
     Defeated,
     InventoryFull,
@@ -177,8 +237,8 @@ pub struct Stats {
     /// 從 1 起算；0 代表不在戰鬥中。
     pub wave: usize,
     pub turn: usize,
-    /// 已使用的金蘋果。
-    pub apples: u32,
+    /// 已使用的果實，例如「3 顆銅蘋果、1 顆金蘋果」；還沒使用時是空的。
+    pub apples: String,
 }
 
 pub enum Event {
@@ -209,9 +269,9 @@ pub struct Runner<'a> {
     ai: Option<Box<dyn Ai + 'a>>,
     last_refresh: Option<Duration>,
     last_fg_check: Option<Duration>,
-    gold_apple: Option<GoldApple>,
-    apples: u32,
-    /// 吃完金蘋果後，還沒進入戰鬥。
+    /// 各種果實已使用的數量，順序同 [`Fruit::ALL`]。
+    eaten: [u32; 4],
+    /// 吃完果實後，還沒進入戰鬥。
     just_ate: bool,
 }
 
@@ -235,9 +295,9 @@ impl<'a> Runner<'a> {
         if cfg.support == SupportMode::Demo && profile.as_ref().is_none_or(|p| p.support.is_none()) {
             return Err(StopReason::Config("這份設定沒有錄到助戰，請改選其他助戰方式".into()));
         }
-        let gold_apple = GoldApple::load(cfg.server);
-        if cfg.gold_apples > 0 && gold_apple.is_none() {
-            return Err(StopReason::Config("自動使用金蘋果目前只支援日版，請取消勾選".into()));
+        let tpl = Templates::load(cfg.server);
+        if tpl.recovery.is_none() && Fruit::ALL.iter().any(|&f| cfg.fruit_limit(f) != FruitLimit::Count(0)) {
+            return Err(StopReason::Config("自動使用果實目前只支援日版，請取消勾選".into()));
         }
         let script = Script::parse(&cfg.script).map_err(|e| StopReason::Config(e.to_string()))?;
         let colors = cards::parse_colors(&cfg.color_order).map_err(StopReason::Config)?;
@@ -246,7 +306,7 @@ impl<'a> Runner<'a> {
             clock,
             on_event,
             cancel,
-            tpl: Templates::load(cfg.server),
+            tpl,
             script,
             colors,
             cfg,
@@ -256,8 +316,7 @@ impl<'a> Runner<'a> {
             ai: None,
             last_refresh: None,
             last_fg_check: None,
-            gold_apple,
-            apples: 0,
+            eaten: [0; 4],
             just_ate: false,
         })
     }
@@ -275,8 +334,9 @@ impl<'a> Runner<'a> {
             Ok(never) => match never {},
         };
         self.log(reason.message());
-        if self.apples > 0 {
-            self.log(format!("共使用 {} 顆金蘋果", self.apples));
+        let eaten = self.eaten_text();
+        if !eaten.is_empty() {
+            self.log(format!("共使用 {eaten}"));
         }
         (reason, self.runs)
     }
@@ -307,7 +367,7 @@ impl<'a> Runner<'a> {
             }
             match found {
                 // 確認與選目標視窗只由打開它的流程處理，這裡不按
-                None | Some((Screen::Confirm | Screen::SelectTarget, _)) => {
+                None | Some((Screen::Confirm | Screen::FruitCount | Screen::SelectTarget, _)) => {
                     if self.clock.now() - last_known > unknown_timeout {
                         return Err(StopReason::Stuck(format!(
                             "超過 {} 秒{}",
@@ -334,7 +394,7 @@ impl<'a> Runner<'a> {
 
     fn handle(&mut self, screen: Screen, found_at: Point, frame: &Frame) -> Res<()> {
         match screen {
-            Screen::Stamina => self.use_gold_apple()?,
+            Screen::Stamina => self.recover_ap()?,
             Screen::Withdraw => return Err(StopReason::Defeated),
             Screen::InventoryFull => return Err(StopReason::InventoryFull),
             Screen::OutOfPods => {
@@ -377,7 +437,7 @@ impl<'a> Runner<'a> {
             Screen::InterludeEnd => self.tap(frame, loc::INTERLUDE_CLOSE)?,
             Screen::CeDetails => self.tap(frame, loc::CE_DETAILS_CLOSE)?,
             // 主迴圈或 `frame` 已先處理
-            Screen::Confirm | Screen::SelectTarget | Screen::ServantStatus => {}
+            Screen::Confirm | Screen::FruitCount | Screen::SelectTarget | Screen::ServantStatus => {}
             Screen::Bond10 | Screen::RankUp => self.tap(frame, loc::CENTER)?,
             Screen::StorySkip => {
                 if !self.cfg.skip_story {
@@ -398,58 +458,140 @@ impl<'a> Runner<'a> {
         Ok(())
     }
 
-    /// 在體力不足的清單中使用一顆金蘋果。每一步都要先認出來才點，不重試。
-    fn use_gold_apple(&mut self) -> Res<()> {
-        let max = self.cfg.gold_apples;
-        let Some(apple) = self.gold_apple.clone().filter(|_| max > 0) else { return Err(StopReason::ApEmpty) };
-        let stop = |why: &str| Err(StopReason::NoApple(why.into()));
+    /// 體力不足時，依序嘗試使用者允許的果實。每一步都要先認出來才點，不重試。
+    fn recover_ap(&mut self) -> Res<()> {
+        if Fruit::ALL.iter().all(|&f| self.cfg.fruit_limit(f) == FruitLimit::Count(0)) {
+            return Err(StopReason::ApEmpty);
+        }
         if self.cfg.dry_run {
-            return stop("試跑不會使用金蘋果");
+            return Err(StopReason::NoApple("試跑不會使用果實".into()));
         }
         self.before_next_run()?;
-        if self.apples >= max {
-            return stop(&format!("已使用設定的 {max} 顆金蘋果"));
-        }
         if self.just_ate {
-            return stop("使用金蘋果後還沒進入戰鬥，體力又不足");
+            return Err(StopReason::NoApple("使用果實後還沒進入戰鬥，體力又不足".into()));
         }
-
-        let list = |f: &Frame, t: &Templates| {
-            let open = is_screen(f, t, Screen::Stamina) && !is_screen(f, t, Screen::Confirm);
-            open.then(|| apple.in_list(f)).flatten()
-        };
-        let Some((frame, (row, lit))) = self.look(ms(3000), list)? else {
-            return stop("回復清單裡找不到金蘋果");
-        };
-        if !lit {
-            return stop("金蘋果已經用完");
+        let mut why = vec![];
+        for fruit in Fruit::ALL {
+            let (name, limit) = (fruit.name(), self.cfg.fruit_limit(fruit));
+            if limit == FruitLimit::Count(0) {
+                continue;
+            }
+            let used = self.eaten[fruit as usize];
+            let left = limit.left(used);
+            if left == Some(0) {
+                why.push(format!("已使用設定的 {used} 顆{name}"));
+                continue;
+            }
+            match self.find_fruit(fruit)? {
+                None => why.push(format!("回復清單裡找不到{name}")),
+                Some((_, (_, false))) => why.push(format!("{name}已經用完")),
+                Some((frame, (row, true))) => {
+                    self.tap(&frame, row)?;
+                    match self.eat(fruit, left)? {
+                        None => return Ok(()),
+                        Some((count, left)) => {
+                            why.push(format!("這次需要 {count} 顆{name}，超過剩餘的上限 {left} 顆"));
+                        }
+                    }
+                }
+            }
         }
-        self.tap(&frame, row)?;
+        Err(StopReason::NoApple(why.join("；")))
+    }
 
+    /// 處理點了果實之後的確認視窗。超過 `left`（`None` 是不限）時取消，並回傳需要與剩餘的數量。
+    fn eat(&mut self, fruit: Fruit, left: Option<u32>) -> Res<Option<(u32, u32)>> {
+        let name = fruit.name();
         let confirm = |f: &Frame, t: &Templates| {
-            is_screen(f, t, Screen::Confirm).then(|| apple.ok_button(f)).flatten()
+            let asking = is_screen(f, t, Screen::Confirm) || is_screen(f, t, Screen::FruitCount);
+            t.recovery.as_ref().filter(|_| asking)?.confirm(f, fruit)
         };
-        let Some((frame, ok)) = self.look(ms(5000), confirm)? else {
-            return Err(StopReason::OutOfSync("認不出金蘋果的確認視窗，沒有按下決定".into()));
+        let Some((frame, (count, ok))) = self.look(ms(5000), confirm)? else {
+            let frame = self.frame()?;
+            let r = self.tpl.recovery.as_ref();
+            if !r.is_some_and(|r| r.asks_about(&frame, fruit) && r.count(&frame).is_none()) {
+                return Err(StopReason::OutOfSync(format!("認不出{name}的確認視窗，沒有按下決定")));
+            }
+            if let Some(cancel) = r.and_then(|r| r.cancel_button(&frame)) {
+                self.tap(&frame, cancel)?;
+            }
+            return Err(StopReason::OutOfSync(format!(
+                "讀不出要使用幾顆{name}（只認得 1–9 顆），沒有按下決定"
+            )));
         };
+        if let Some(left) = left.filter(|&left| count > left) {
+            let Some(cancel) = self.tpl.recovery.as_ref().and_then(|r| r.cancel_button(&frame)) else {
+                return Err(StopReason::OutOfSync(format!("認不出{name}視窗的取消按鈕，沒有按下決定")));
+            };
+            self.tap(&frame, cancel)?;
+            self.recovery_list()?;
+            return Ok(Some((count, left)));
+        }
         // 先計數再按，不論結果如何都不會超過上限
-        self.apples += 1;
+        let used = &mut self.eaten[fruit as usize];
+        *used += count;
+        let (used, limit) = (*used, self.cfg.fruit_limit(fruit));
         self.just_ate = true;
-        self.log(format!("使用金蘋果（第 {} 顆，最多 {max} 顆）", self.apples));
+        let nth = if count == 1 { used.to_string() } else { format!("{}–{used}", used - count + 1) };
+        self.log(format!("使用{name}（第 {nth} 顆，{limit}）"));
         self.emit_stats();
         self.tap(&frame, ok)?;
 
         let closed = |f: &Frame, t: &Templates| {
-            (!is_screen(f, t, Screen::Stamina) && !is_screen(f, t, Screen::Confirm)).then_some(())
+            let open = [Screen::Stamina, Screen::Confirm, Screen::FruitCount].iter().any(|&s| is_screen(f, t, s));
+            (!open).then_some(())
         };
         // 隔一秒再看一次，避免把切換途中的畫面當成已經關閉
         for _ in 0..2 {
             self.sleep(ms(1000))?;
             if self.look(ms(20_000), closed)?.is_none() {
-                return Err(StopReason::OutOfSync("使用金蘋果後，回復視窗沒有關閉".into()));
+                return Err(StopReason::OutOfSync(format!("使用{name}後，回復視窗沒有關閉")));
             }
         }
-        Ok(())
+        Ok(None)
+    }
+
+    /// 在回復清單中找果實，需要時先往下、再往上捲動。清單可能停在任何位置。
+    fn find_fruit(&mut self, fruit: Fruit) -> Res<Option<(Frame, (Point, bool))>> {
+        let see = |f: &Frame, t: &Templates| t.recovery.as_ref()?.in_list(f, fruit);
+        let mut frame = self.recovery_list()?;
+        if let Some(found) = see(&frame, &self.tpl) {
+            return Ok(Some((frame, found)));
+        }
+        let (low, high) = loc::RECOVERY_SWIPE;
+        for (from, to) in [(low, high), (high, low)] {
+            for _ in 0..FRUIT_SCROLLS {
+                self.check_cancel()?;
+                self.dev.swipe(frame.to_device(from), frame.to_device(to), 900)?;
+                self.sleep(ms(500))?;
+                let next = self.recovery_list()?;
+                if let Some(found) = see(&next, &self.tpl) {
+                    return Ok(Some((next, found)));
+                }
+                let moved = !same_list(&frame, &next);
+                frame = next;
+                if !moved {
+                    break;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// 等回復清單打開並靜止。
+    fn recovery_list(&mut self) -> Res<Frame> {
+        let start = self.clock.now();
+        let mut last: Option<Frame> = None;
+        while self.clock.now() - start <= ms(10_000) {
+            let frame = self.frame()?;
+            let open = is_screen(&frame, &self.tpl, Screen::Stamina) && !is_screen(&frame, &self.tpl, Screen::Confirm);
+            if open && last.as_ref().is_some_and(|l| same_list(l, &frame)) {
+                return Ok(frame);
+            }
+            last = open.then_some(frame);
+            self.sleep(ms(300))?;
+        }
+        Err(StopReason::OutOfSync("體力回復清單沒有打開，或一直在動".into()))
     }
 
     fn finish_run(&mut self) {
@@ -592,7 +734,7 @@ impl<'a> Runner<'a> {
         self.log(format!("更新助戰列表（第 {count} 次）"));
         let frame = self.require(Screen::Support)?;
         self.tap(&frame, loc::SUPPORT_REFRESH)?;
-        let confirm = |f: &Frame, t: &Templates| f.find(t.get(Tpl::Confirm), loc::CONFIRM, MIN_SCORE).is_some();
+        let confirm = |f: &Frame, t: &Templates| is_screen(f, t, Screen::Confirm);
         if !self.wait_until(ms(4000), confirm)? {
             return Err(StopReason::OutOfSync("更新助戰列表時沒有出現確認視窗".into()));
         }
@@ -675,6 +817,7 @@ impl<'a> Runner<'a> {
                 if t.combo.is_empty() {
                     t.combo = plan.combo;
                 }
+                t.np_servant |= plan.np_servant;
                 self.log(format!("AI：改為「{t}」（{reason}）"));
                 Ok(t)
             }
@@ -831,7 +974,11 @@ impl<'a> Runner<'a> {
         }
         self.log(format!("指令卡：{}", describe(&hand)));
 
-        let (picks, set) = cards::choose(&hand, &self.colors, &plan.combo, plan.nps.len());
+        let mates = match plan.nps[..] {
+            [np] | [np, _] if plan.np_servant => self.np_mates(&frame, np)?,
+            _ => vec![],
+        };
+        let (picks, set) = cards::choose_with(&hand, &self.colors, &plan.combo, plan.nps.len(), &mates);
         if !plan.combo.is_empty() && plan.nps.len() < 3 {
             self.log(match set {
                 Some(s) => format!("湊{}", cards::set_name(&s)),
@@ -868,6 +1015,28 @@ impl<'a> Runner<'a> {
             self.sleep(ms(700))?;
         }
         Ok(())
+    }
+
+    /// 和寶具 `np` 同一位從者的指令卡。對象是當下的寶具卡，因為途中可能換人。認不出來時是空的。
+    fn np_mates(&mut self, frame: &Frame, np: usize) -> Res<Vec<usize>> {
+        let mut seen = Likeness::read(frame, np);
+        // 寶具卡會閃光，不確定時多看兩張
+        for _ in 0..2 {
+            if seen.mates().is_some() {
+                break;
+            }
+            self.sleep(ms(150))?;
+            let next = self.frame()?;
+            seen.merge(&Likeness::read(&next, np));
+        }
+        let mates = seen.mates().unwrap_or_default();
+        self.log(if mates.is_empty() {
+            format!("認不出和寶具 {} 同一位從者的卡，照一般方式選卡", np + 1)
+        } else {
+            let slots: Vec<_> = mates.iter().map(|i| (i + 1).to_string()).collect();
+            format!("和寶具 {} 同一位從者的卡：第 {} 張", np + 1, slots.join("、"))
+        });
+        Ok(mates)
     }
 
     fn tap_card(&mut self, frame: &Frame, p: Point) -> Res<()> {
@@ -991,10 +1160,21 @@ impl<'a> Runner<'a> {
         (self.on_event)(Event::Log(msg.into()));
     }
 
+    fn eaten_text(&self) -> String {
+        let used = Fruit::ALL.iter().zip(self.eaten).filter(|u| u.1 > 0);
+        used.map(|(f, n)| format!("{n} 顆{}", f.name())).collect::<Vec<_>>().join("、")
+    }
+
     fn emit_stats(&mut self) {
         let (wave, turn) = self.stage.current().map_or((0, 0), |(w, t)| (w + 1, t + 1));
-        (self.on_event)(Event::Stats(Stats { runs: self.runs, max_runs: self.cfg.max_runs, wave, turn, apples: self.apples }));
+        let apples = self.eaten_text();
+        (self.on_event)(Event::Stats(Stats { runs: self.runs, max_runs: self.cfg.max_runs, wave, turn, apples }));
     }
+}
+
+/// 回復清單沒有移動。
+fn same_list(a: &Frame, b: &Frame) -> bool {
+    match_best(&a.crop(loc::RECOVERY_NAMES), &b.crop(loc::RECOVERY_NAMES)).is_some_and(|m| m.0 > 0.985)
 }
 
 fn describe(hand: &[cards::Card]) -> String {
@@ -1016,4 +1196,31 @@ fn describe(hand: &[cards::Card]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_explicit_word_is_unlimited() {
+        let read = |json: &str| serde_json::from_str::<RunConfig>(json);
+        let cfg = read(r#"{"copper_apples":"unlimited","blue_apples":0,"gold_apples":7}"#).unwrap();
+        // 沒寫的是不使用
+        let want = [FruitLimit::Unlimited, FruitLimit::Count(0), FruitLimit::Count(0), FruitLimit::Count(7)];
+        assert_eq!(Fruit::ALL.map(|f| cfg.fruit_limit(f)), want);
+        let text = serde_json::to_string(&cfg).unwrap();
+        assert!(text.contains(r#""copper_apples":"unlimited","blue_apples":0"#), "{text}");
+        assert_eq!(Fruit::ALL.map(|f| read(&text).unwrap().fruit_limit(f)), want);
+        for bad in ["null", "true", "-1", "1.5", "\"\"", "\"3\"", "\"Unlimited\"", "\"count\"", "[]", "{}", "{\"count\":3}"] {
+            assert!(read(&format!(r#"{{"copper_apples":{bad}}}"#)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn unlimited_never_runs_out() {
+        assert_eq!([0, 99, 100, 5000].map(|used| FruitLimit::Unlimited.left(used)), [None; 4]);
+        assert_eq!([0, 98, 99, 100].map(|used| FruitLimit::Count(99).left(used)), [99, 1, 0, 0].map(Some));
+        assert_eq!(FruitLimit::default().left(0), Some(0));
+    }
 }

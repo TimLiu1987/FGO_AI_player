@@ -38,6 +38,8 @@ pub enum Screen {
     FriendRequest,
     /// 一般確認視窗。背後的畫面仍可能露出來，不可當成那個畫面操作。
     Confirm,
+    /// 使用果實的數量視窗。
+    FruitCount,
     Bond10,
     CeDetails,
     RankUp,
@@ -66,6 +68,7 @@ impl Screen {
             Screen::StorySkip => "劇情",
             Screen::FriendRequest => "好友申請",
             Screen::Confirm => "確認視窗",
+            Screen::FruitCount => "選擇果實數量",
             Screen::Bond10 => "羈絆禮裝",
             Screen::CeDetails => "禮裝詳細",
             Screen::RankUp => "強化完成",
@@ -107,7 +110,21 @@ fn dialog(frame: &Frame, t: &Templates) -> Option<(Screen, Match)> {
     target.or_else(|| d.servant_status(frame).map(|m| (Screen::ServantStatus, m)))
 }
 
+/// 使用體力回復道具的視窗。捲動後的清單沒有聖晶石，所以另外看標題。
+fn recovery(frame: &Frame, t: &Templates) -> Option<(Screen, Match)> {
+    let r = t.recovery.as_ref()?;
+    if let Some(m) = r.count_dialog(frame) {
+        return Some((Screen::FruitCount, m));
+    }
+    let m = r.list_title(frame)?;
+    // 清單可能露在確認視窗後面
+    frame.find(t.get(Tpl::Confirm), loc::CONFIRM, MIN_SCORE).is_none().then_some((Screen::Stamina, m))
+}
+
 pub fn detect(frame: &Frame, t: &Templates) -> Option<(Screen, Match)> {
+    if let Some(found) = recovery(frame, t) {
+        return Some(found);
+    }
     RULES.iter().find_map(|&(s, tpl, r, min)| {
         let over = if s == Screen::Battle { dialog(frame, t) } else { None };
         over.or_else(|| frame.find(t.get(tpl), r, min).map(|m| (s, m)))
@@ -117,7 +134,12 @@ pub fn detect(frame: &Frame, t: &Templates) -> Option<(Screen, Match)> {
 /// 被視窗蓋住的戰鬥指令畫面不算 `Battle`。
 pub fn is_screen(frame: &Frame, t: &Templates, screen: Screen) -> bool {
     let over = || dialog(frame, t).map(|d| d.0);
+    let asking = || recovery(frame, t).map(|d| d.0);
     match screen {
+        Screen::FruitCount => asking() == Some(screen),
+        Screen::Stamina if asking() == Some(screen) => true,
+        // 數量視窗也有相同的底部文字，但不是一般確認視窗
+        Screen::Confirm if asking() == Some(Screen::FruitCount) => false,
         Screen::SelectTarget | Screen::ServantStatus => over() == Some(screen),
         _ => {
             RULES

@@ -6,7 +6,7 @@ use image::GrayImage;
 use include_dir::{include_dir, Dir};
 use serde::{Deserialize, Serialize};
 
-use crate::geom::Point;
+use crate::geom::{Point, Region};
 use crate::locations as loc;
 use crate::screens::MIN_SCORE;
 use crate::vision::{to_gray, Frame, Match};
@@ -97,6 +97,7 @@ pub struct Templates {
     images: HashMap<Tpl, GrayImage>,
     /// 沒有素材的伺服器為 `None`。
     pub dialogs: Option<BattleDialogs>,
+    pub recovery: Option<Recovery>,
 }
 
 impl Templates {
@@ -114,6 +115,7 @@ impl Templates {
                 })
                 .collect(),
             dialogs: BattleDialogs::load(server),
+            recovery: Recovery::load(server),
         }
     }
 
@@ -197,12 +199,135 @@ impl GoldApple {
     /// 確定是「使用 1 個金蘋果」的確認視窗時，回傳「決定」的位置。
     pub fn ok_button(&self, f: &Frame) -> Option<Point> {
         f.find_text(&self.confirm, loc::RECOVERY_CONFIRM, APPLE_MIN)?;
-        let ok = f.find_text(&self.ok, loc::RECOVERY_OK, APPLE_MIN)?;
+        self.lit_ok(f, loc::RECOVERY_OK)
+    }
+
+    /// 可以按的「決定」。
+    fn lit_ok(&self, f: &Frame, area: Region) -> Option<Point> {
+        let ok = f.find_text(&self.ok, area, APPLE_MIN)?;
         f.is_lit(&self.ok, &ok).then(|| ok.region.center())
     }
 
     pub fn images(&self) -> [&GrayImage; 3] {
         [&self.name, &self.confirm, &self.ok]
+    }
+}
+
+/// 可以自動使用的體力回復道具。依回復量由少到多排列，也就是使用順序。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Fruit {
+    Copper,
+    Blue,
+    Silver,
+    Gold,
+}
+
+impl Fruit {
+    pub const ALL: [Fruit; 4] = [Fruit::Copper, Fruit::Blue, Fruit::Silver, Fruit::Gold];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Fruit::Copper => "銅蘋果",
+            Fruit::Blue => "藍蘋果",
+            Fruit::Silver => "銀蘋果",
+            Fruit::Gold => "金蘋果",
+        }
+    }
+}
+
+/// AP 回復清單與確認視窗的辨識圖，截自日版實機。
+pub struct Recovery {
+    /// 清單的標題「AP回復」與下一行說明。
+    title: GrayImage,
+    /// 名稱，順序同 [`Fruit::ALL`]。
+    names: [GrayImage; 4],
+    /// 沒有數量滑桿的確認視窗，只有金蘋果的素材。
+    gold: GoldApple,
+    /// 有數量滑桿的確認視窗。
+    count_title: GrayImage,
+    label: GrayImage,
+    unit: GrayImage,
+    cancel: GrayImage,
+    /// 1–9，截自「消費数：N個」。
+    digits: Vec<(u32, GrayImage)>,
+}
+
+impl Recovery {
+    fn load(server: Server) -> Option<Self> {
+        let get = |name: &str| optional(server, name);
+        let digit = |n: u32| Some((n, get(&format!("fruit_digit_{n}"))?));
+        let gold = GoldApple::load(server)?;
+        Some(Self {
+            title: get("recovery_title")?,
+            names: [get("copper_fruit")?, get("blue_fruit")?, get("silver_fruit")?, gold.name.clone()],
+            gold,
+            count_title: get("fruit_count_title")?,
+            label: get("fruit_count_label")?,
+            unit: get("fruit_count_unit")?,
+            cancel: get("fruit_cancel")?,
+            digits: (1..=9).map(digit).collect::<Option<_>>()?,
+        })
+    }
+
+    /// 清單的標題。捲動後看不到聖晶石時，靠它認出清單。
+    pub fn list_title(&self, f: &Frame) -> Option<Match> {
+        f.find(&self.title, loc::RECOVERY_TITLE, MIN_SCORE)
+    }
+
+    /// 清單中整列都露出來的果實，以及能不能用（0 個時會變暗）。
+    pub fn in_list(&self, f: &Frame, fruit: Fruit) -> Option<(Point, bool)> {
+        let name = self.name(fruit);
+        let m = f.find_text(name, loc::RECOVERY_NAMES, APPLE_MIN)?;
+        let p = m.region.center();
+        loc::RECOVERY_VISIBLE.contains(&p.y).then(|| (p, f.is_lit(name, &m)))
+    }
+
+    /// 有數量滑桿的確認視窗。
+    pub fn count_dialog(&self, f: &Frame) -> Option<Match> {
+        f.find(&self.count_title, loc::FRUIT_TITLE, MIN_SCORE)
+    }
+
+    /// 數量視窗上的果實是不是 `fruit`。
+    pub fn asks_about(&self, f: &Frame, fruit: Fruit) -> bool {
+        self.count_dialog(f).is_some() && f.find_text(self.name(fruit), loc::FRUIT_NAME, APPLE_MIN).is_some()
+    }
+
+    /// 「消費数：N個」的 N。只認得一位數；兩位數會重新置中，「個」不在預期的位置，所以是 `None`。
+    pub fn count(&self, f: &Frame) -> Option<u32> {
+        let label = f.find_text(&self.label, loc::FRUIT_COUNT, APPLE_MIN)?.region;
+        f.find(&self.unit, loc::fruit_unit(label), APPLE_MIN)?;
+        let read = |(n, t): &(u32, GrayImage)| Some((*n, f.find(t, loc::fruit_digit(label), APPLE_MIN)?.score));
+        self.digits.iter().filter_map(read).max_by(|a, b| a.1.total_cmp(&b.1)).map(|d| d.0)
+    }
+
+    /// 確定視窗問的是 `fruit`，數量讀得出來，而且能按決定時，回傳數量與「決定」的位置。
+    pub fn confirm(&self, f: &Frame, fruit: Fruit) -> Option<(u32, Point)> {
+        if self.count_dialog(f).is_none() {
+            return if fruit == Fruit::Gold { self.gold.ok_button(f).map(|p| (1, p)) } else { None };
+        }
+        if !self.asks_about(f, fruit) {
+            return None;
+        }
+        Some((self.count(f)?, self.gold.lit_ok(f, loc::FRUIT_OK)?))
+    }
+
+    pub fn cancel_button(&self, f: &Frame) -> Option<Point> {
+        self.count_dialog(f)?;
+        let m = f.find(&self.cancel, loc::FRUIT_CANCEL, APPLE_MIN)?;
+        f.is_lit(&self.cancel, &m).then(|| m.region.center())
+    }
+
+    pub fn name(&self, fruit: Fruit) -> &GrayImage {
+        &self.names[fruit as usize]
+    }
+
+    pub fn digits(&self) -> &[(u32, GrayImage)] {
+        &self.digits
+    }
+
+    /// 清單標題、數量視窗標題、「の果実の消費数：」、「個」、「キャンセル」、「決定」。
+    pub fn images(&self) -> [&GrayImage; 6] {
+        [&self.title, &self.count_title, &self.label, &self.unit, &self.cancel, &self.gold.ok]
     }
 }
 

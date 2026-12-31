@@ -1,11 +1,12 @@
 //! 以日版實機截圖（只保留辨識區域）驗證樣板。
 
 use aifgo_core::cards::{read_cards, Affinity, CardType::*};
+use aifgo_core::faces::Likeness;
 use aifgo_core::geom::{pt, rg, Region};
 use aifgo_core::screens::{detect, is_screen};
 use aifgo_core::learn::Learner;
 use aifgo_core::profile::{SupportPick, Thumb};
-use aifgo_core::templates::{GoldApple, Templates, Tpl};
+use aifgo_core::templates::{Fruit, GoldApple, Templates, Tpl};
 use aifgo_core::vision::Frame;
 use aifgo_core::{locations as loc, Profile, Screen, Server, StopReason};
 
@@ -191,6 +192,50 @@ fn change(img: &mut image::RgbImage, r: Region, f: impl Fn(u8) -> u8) {
     }
 }
 
+/// 只留下人物的選卡畫面：檔名、可用的寶具、各張指令卡是幾號從者。w2 起 1 號換了人，w3 的 2、3 號都是金髮。
+const FACES: [(&str, usize, [usize; 5]); 5] = [
+    ("jp_faces_w1.jpg", 0, [2, 1, 3, 1, 1]),
+    ("jp_faces_w2_1.jpg", 0, [1, 3, 2, 2, 2]),
+    ("jp_faces_w2_5.jpg", 0, [1, 3, 2, 2, 2]),
+    ("jp_faces_w3_1.jpg", 2, [2, 3, 3, 1, 1]),
+    ("jp_faces_w3_4.jpg", 2, [2, 3, 3, 1, 1]),
+];
+
+#[test]
+fn matches_cards_to_the_np_servant() {
+    let (mut same, mut other) = (1f32, 0f32);
+    for (file, np, who) in FACES {
+        let l = Likeness::read(&frame(file), np);
+        for i in 0..5 {
+            let pairs = (0..i).map(|j| (who[i] == who[j], l.cards[i][j]));
+            for (is_same, s) in pairs.chain([(who[i] == np + 1, l.np[i])]) {
+                if is_same { same = same.min(s) } else { other = other.max(s) }
+            }
+        }
+        let want: Vec<_> = (0..5).filter(|&i| who[i] == np + 1).collect();
+        assert_eq!(l.mates(), Some(want), "{file}: {l:?}");
+    }
+    println!("同一位最低 {same:.2}，不同位最高 {other:.2}");
+    assert!(same > 0.6 && other < 0.2, "{same} {other}");
+}
+
+#[test]
+fn does_not_guess_without_a_readable_np_card() {
+    for (file, np, _) in FACES {
+        // 其他位置沒有寶具卡
+        for k in (0..3).filter(|&k| k != np) {
+            assert_eq!(Likeness::read(&frame(file), k).mates(), None, "{file} {k}");
+        }
+        let path = format!("{}/tests/fixtures/{file}", env!("CARGO_MANIFEST_DIR"));
+        let mut img = image::open(path).unwrap().to_rgb8();
+        change(&mut img, loc::np_face(np).pad(20), |_| 0);
+        assert_eq!(Likeness::read(&Frame::new(&img).unwrap(), np).mates(), None, "{file}");
+    }
+    for k in 0..3 {
+        assert_eq!(Likeness::read(&frame("jp_cards.jpg"), k).mates(), None, "jp_cards {k}");
+    }
+}
+
 const GOLD_ROW: Region = rg(880, 530, 400, 250);
 
 #[test]
@@ -261,10 +306,222 @@ fn other_screens_are_not_apple_dialogs() {
     let apple = GoldApple::load(Server::Jp).unwrap();
     for file in ["jp_menu.png", "jp_support.jpg", "jp_party.jpg", "jp_battle.jpg", "jp_cards.jpg", "jp_result.jpg",
         "jp_drops.jpg", "jp_confirm.jpg", "jp_quests_a.jpg", "jp_quests_b.jpg", "jp_quests_c.jpg",
-        "jp_support_list.jpg", "jp_support_scrolled.jpg"]
+        "jp_support_list.jpg", "jp_support_scrolled.jpg", "jp_fruit_copper.png"]
     {
         let f = frame(file);
         assert_eq!((apple.in_list(&f), apple.ok_button(&f)), (None, None), "{file}");
+    }
+}
+
+const LISTS: [&str; 2] = ["jp_recovery_scrolled", "jp_recovery_scrolled_menu"];
+const COUNTS: [(&str, Fruit, u32); 3] =
+    [("jp_fruit_copper", Fruit::Copper, 3), ("jp_fruit_blue", Fruit::Blue, 1), ("jp_fruit_silver", Fruit::Silver, 1)];
+
+#[test]
+fn tells_fruits_apart() {
+    let t = Templates::load(Server::Jp);
+    let r = t.recovery.as_ref().unwrap();
+    assert!(Templates::load(Server::Tw).recovery.is_none());
+    // 每一列的名稱：正確的分數與最接近的錯誤分數
+    let check = |what: &str, f: &Frame, area: Region, want: Fruit| {
+        let score = |k: Fruit| f.best(r.name(k), area).unwrap().score;
+        let wrong = Fruit::ALL.into_iter().filter(|&k| k != want).max_by(|a, b| score(*a).total_cmp(&score(*b))).unwrap();
+        println!("{what} {}：{:.3}，最接近的錯誤是{} {:.3}", want.name(), score(want), wrong.name(), score(wrong));
+        assert!(score(want) > 0.95 && score(wrong) < 0.9);
+        for k in Fruit::ALL {
+            assert_eq!(f.find_text(r.name(k), area, 0.9).is_some(), k == want, "{what} {k:?}");
+        }
+    };
+    let row = |y| rg(880, y, 400, 120);
+    for file in LISTS {
+        let f = frame(&format!("{file}.png"));
+        for (y, k) in [(280, Fruit::Silver), (575, Fruit::Blue), (870, Fruit::Copper)] {
+            check(file, &f, row(y), k);
+            let (p, lit) = r.in_list(&f, k).unwrap();
+            assert!(row(y).contains(p) && lit);
+        }
+        assert_eq!(r.in_list(&f, Fruit::Gold), None);
+        let dark = recovery(file, |i| change(i, row(870), |v| (v as f32 * 0.45) as u8));
+        assert!(!r.in_list(&dark, Fruit::Copper).unwrap().1);
+    }
+    let top = frame("jp_recovery_list.png");
+    check("jp_recovery_list", &top, row(530), Fruit::Gold);
+    check("jp_recovery_list", &top, row(825), Fruit::Silver);
+    for (file, k, _) in COUNTS {
+        check(file, &frame(&format!("{file}.png")), loc::FRUIT_NAME, k);
+    }
+}
+
+#[test]
+fn a_cut_off_row_is_not_used() {
+    let t = Templates::load(Server::Jp);
+    let r = t.recovery.as_ref().unwrap();
+    // 整個清單往下移，赤銅的名稱還在，但下半列已經看不到
+    let moved = recovery("jp_recovery_scrolled", |i| {
+        let rows = image::imageops::crop_imm(i, 440, 104, 200, 400).to_image();
+        change(i, rg(880, 208, 400, 900), |_| 0);
+        image::imageops::replace(i, &rows, 440, 124);
+    });
+    assert_eq!(r.in_list(&moved, Fruit::Copper), None);
+    assert!(r.in_list(&moved, Fruit::Blue).is_some());
+}
+
+#[test]
+fn reads_only_known_amounts() {
+    let t = Templates::load(Server::Jp);
+    let r = t.recovery.as_ref().unwrap();
+    for (file, k, n) in COUNTS {
+        let f = frame(&format!("{file}.png"));
+        for other in Fruit::ALL {
+            assert_eq!(r.confirm(&f, other).map(|c| c.0), (other == k).then_some(n), "{file} {other:?}");
+        }
+        let (_, ok) = r.confirm(&f, k).unwrap();
+        assert!((1600..1760).contains(&ok.x) && (1130..1200).contains(&ok.y), "{ok:?}");
+        let cancel = r.cancel_button(&f).unwrap();
+        assert!((800..960).contains(&cancel.x) && (1130..1200).contains(&cancel.y), "{cancel:?}");
+    }
+    let digits = r.digits();
+    for (n, img) in digits {
+        for (m, tpl) in digits.iter().filter(|d| d.0 != *n) {
+            let s = aifgo_core::vision::match_best(img, tpl).unwrap().0;
+            assert!(s < 0.75, "{n} 像 {m}：{s}");
+        }
+    }
+
+    // 把數字換掉
+    let put = |cells: &[&image::GrayImage]| {
+        recovery("jp_fruit_copper", |i| {
+            // 每多一位數，兩邊各移半個字
+            let wide = 10 * (cells.len() as i64 - 1);
+            let left = image::imageops::crop_imm(i, 470, 346, 284, 44).to_image();
+            let right = image::imageops::crop_imm(i, 774, 346, 36, 44).to_image();
+            image::imageops::replace(i, &left, 470 - wide, 346);
+            image::imageops::replace(i, &right, 774 + wide, 346);
+            for (k, c) in cells.iter().enumerate() {
+                let c = image::DynamicImage::from((*c).clone()).to_rgb8();
+                image::imageops::replace(i, &c, 754 - wide + 20 * k as i64, 355);
+            }
+        })
+    };
+    let digit = |n: u32| &digits.iter().find(|d| d.0 == n).unwrap().1;
+    let count = |cells: &[&image::GrayImage]| r.confirm(&put(cells), Fruit::Copper).map(|c| c.0);
+    for (n, img) in digits {
+        assert_eq!(count(&[img]), Some(*n));
+    }
+    // 兩位數
+    assert_eq!(count(&[digit(1), digit(3)]), None);
+    assert_eq!(count(&[digit(3), digit(1)]), None);
+    assert_eq!(count(&[digit(1), digit(1)]), None);
+    assert_eq!(count(&[digit(1), digit(2)]), None);
+
+    // 每個條件缺一不可：標題、名稱、數量、決定
+    for area in [loc::FRUIT_TITLE, loc::FRUIT_NAME, loc::FRUIT_COUNT, loc::FRUIT_OK] {
+        assert_eq!(r.confirm(&recovery("jp_fruit_copper", |i| change(i, area, |_| 60)), Fruit::Copper), None);
+    }
+    let dim = recovery("jp_fruit_copper", |i| change(i, loc::FRUIT_OK, |v| (v as f32 * 0.45) as u8));
+    assert_eq!(r.confirm(&dim, Fruit::Copper), None);
+}
+
+/// 實機「消費数：N個」那一行，由上到下是這些數量。1 和 3 在 [`COUNTS`] 的畫面裡。
+const DIGIT_ROWS: [u32; 8] = [2, 4, 5, 6, 7, 8, 9, 10];
+
+#[test]
+fn reads_every_real_amount() {
+    let t = Templates::load(Server::Jp);
+    let r = t.recovery.as_ref().unwrap();
+    let path = format!("{}/tests/fixtures/jp_count_digit_rows.png", env!("CARGO_MANIFEST_DIR"));
+    let rows = image::open(path).unwrap().to_rgb8();
+    let shots = DIGIT_ROWS.iter().enumerate().map(|(i, &n)| {
+        let row = image::imageops::crop_imm(&rows, 0, 44 * i as u32, 360, 44).to_image();
+        (n, Fruit::Copper, "jp_fruit_copper", Some(row))
+    });
+    let shots = shots.chain(COUNTS.map(|(file, k, n)| (n, k, file, None)));
+    let mut seen = vec![];
+    println!("數量：正確的分數、最像的其他數字");
+    for (n, fruit, file, row) in shots {
+        let base = |i: &mut image::RgbImage| {
+            if let Some(row) = &row {
+                image::imageops::replace(i, row, 460, 346);
+            }
+        };
+        let want = (n < 10).then_some(n);
+        let f = recovery(file, base);
+        assert_eq!(r.confirm(&f, fruit).map(|c| c.0), want, "{file} {n}");
+        let label = f.best(r.images()[2], loc::FRUIT_COUNT).unwrap().region;
+        let mut scores: Vec<_> =
+            r.digits().iter().map(|(d, t)| (f.best(t, loc::fruit_digit(label)).unwrap().score, *d)).collect();
+        scores.sort_by(|a, b| b.0.total_cmp(&a.0));
+        if want.is_some() {
+            assert!(scores[0].1 == n && scores[0].0 > 0.95 && scores[1].0 < 0.75, "{n}: {scores:?}");
+            println!("{n}：{:.3}、{} 的 {:.3}", scores[0].0, scores[1].1, scores[1].0);
+            seen.push(n);
+        }
+
+        // 平移整行，或只平移數字；含半個像素。只能讀對或讀不出
+        let (line, digit) = ((460u32, 346u32, 360u32, 44u32), (label.x as u32 / 2 + 219, 353, 24, 32));
+        let mut read = 0;
+        for (at, (x, y, w, h)) in [("整行", line), ("數字", digit)] {
+            for (dx, dy) in (-4i32..=4).flat_map(|x| (-4i32..=4).map(move |y| (x, y))) {
+                let moved = recovery(file, |i| {
+                    base(i);
+                    let old = i.clone();
+                    let px = |x: i32, y: i32| old.get_pixel(x as u32, y as u32).0[0] as u32;
+                    for (x, y) in (y..y + h).flat_map(|y| (x..x + w).map(move |x| (x, y))) {
+                        // 以半個像素為單位往回取樣
+                        let (sx, sy) = (2 * x as i32 - dx, 2 * y as i32 - dy);
+                        let (x0, y0, x1, y1) = (sx >> 1, sy >> 1, (sx + 1) >> 1, (sy + 1) >> 1);
+                        let v = (px(x0, y0) + px(x1, y0) + px(x0, y1) + px(x1, y1) + 2) / 4;
+                        i.put_pixel(x, y, image::Rgb([v as u8; 3]));
+                    }
+                });
+                let got = r.confirm(&moved, fruit).map(|c| c.0);
+                assert!(got.is_none() || got == want, "{file} {n} {at}平移 {dx},{dy}（半像素）讀成 {got:?}");
+                // 整行移動整數像素時一定要讀得出來
+                if at == "整行" && dx % 2 == 0 && dy % 2 == 0 {
+                    assert_eq!(got, want, "{file} {n} {dx},{dy}");
+                }
+                read += got.is_some() as u32;
+            }
+        }
+        println!("    平移 162 種，讀對 {read} 種");
+    }
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+}
+
+#[test]
+fn recovery_windows_are_not_mixed_up() {
+    let t = Templates::load(Server::Jp);
+    let r = t.recovery.as_ref().unwrap();
+    for file in LISTS {
+        assert_eq!(detect(&frame(&format!("{file}.png")), &t).unwrap().0, Screen::Stamina, "{file}");
+    }
+    for (file, ..) in COUNTS {
+        let f = frame(&format!("{file}.png"));
+        assert_eq!(detect(&f, &t).unwrap().0, Screen::FruitCount, "{file}");
+        // 底部文字和一般確認視窗相同，但不可當成一般確認視窗
+        assert!(f.best(t.get(Tpl::Confirm), loc::CONFIRM).unwrap().score > 0.8);
+        assert!(!is_screen(&f, &t, Screen::Confirm) && !is_screen(&f, &t, Screen::Stamina));
+    }
+    println!("分數：清單標題、數量視窗標題");
+    let dir = format!("{}/tests/fixtures", env!("CARGO_MANIFEST_DIR"));
+    for e in std::fs::read_dir(dir).unwrap() {
+        let file = e.unwrap().file_name().into_string().unwrap();
+        // 頭像與文字片段不是整張畫面
+        if ["slot", "servant.png", "digit", "five"].iter().any(|s| file.contains(s)) {
+            continue;
+        }
+        let f = frame(&file);
+        let s = [f.best(r.images()[0], loc::RECOVERY_TITLE), f.best(r.images()[1], loc::FRUIT_TITLE)].map(|m| m.unwrap().score);
+        println!("{file:32} {s:.2?}");
+        let (list, count) = (file.contains("scrolled") && file.contains("recovery"), file.contains("fruit"));
+        assert!((s[0] > 0.9) == list && (s[1] > 0.9) == count, "{file}: {s:?}");
+        assert!((list || s[0] < 0.6) && (count || s[1] < 0.6), "{file}: {s:?}");
+        assert_eq!(is_screen(&f, &t, Screen::FruitCount), count, "{file}");
+        if !count {
+            assert!([Fruit::Copper, Fruit::Blue, Fruit::Silver].iter().all(|&k| r.confirm(&f, k).is_none()), "{file}");
+        }
     }
 }
 

@@ -174,11 +174,11 @@ impl Profile {
         Ok(())
     }
 
-    /// 略過的步驟或指令卡組合真的改變時才重新產生腳本，否則保留使用者手改的腳本。
+    /// 略過的步驟或指令卡偏好真的改變時才重新產生腳本，否則保留使用者手改的腳本。
     fn set_plan(&mut self, mut skipped: Vec<usize>, mut cards: Vec<TurnCards>) {
         skipped.sort_unstable();
         skipped.dedup();
-        cards.retain(|c| !c.combo.is_empty());
+        cards.retain(|c| !c.is_empty());
         cards.sort_by_key(|c| (c.wave, c.turn));
         if skipped != self.lesson.skipped || cards != self.lesson.cards {
             self.lesson.skipped = skipped;
@@ -405,7 +405,7 @@ mod tests {
     }
 
     fn cards(wave: usize, turn: usize, text: &str) -> TurnCards {
-        TurnCards { wave, turn, combo: combo(text) }
+        TurnCards { wave, turn, combo: combo(text), np_servant: false }
     }
 
     /// 兩波，第二波有兩回合；每回合一個技能。
@@ -441,6 +441,29 @@ mod tests {
         }
         p.edit(Outline { cards: vec![], ..outline(&p) }).unwrap();
         assert_eq!(p.script, "abc,#,d,e");
+    }
+
+    #[test]
+    fn outline_keeps_the_np_servant_preference() {
+        let mut p = longer();
+        let marked = |c: TurnCards| TurnCards { np_servant: true, ..c };
+        let want = [marked(cards(0, 0, "BBB")), marked(cards(1, 1, ""))];
+        p.edit(Outline { cards: want.to_vec(), ..outline(&p) }).unwrap();
+        assert_eq!(p.script, "abc[BBB][S],#,d,e[S]");
+        assert!(p.lesson.cards == want && !p.script_edited());
+        // AI 重新整理組合時保留勾選
+        let rule = CardRule { wave: 0, turn: 0, combo: combo("QQQ"), said: 0 };
+        p.apply(&Rules { cards: vec![rule], ..Default::default() });
+        assert_eq!(p.script, "abc[QQQ][S],#,d[QQQ],e[QQQ][S]");
+
+        // 存檔再讀回；舊檔沒有這個欄位
+        let mut v = serde_json::to_value(&p).unwrap();
+        assert_eq!(serde_json::from_value::<Profile>(v.clone()).unwrap(), p);
+        for c in v["lesson"]["cards"].as_array_mut().unwrap() {
+            c.as_object_mut().unwrap().remove("np_servant");
+        }
+        let old: Profile = serde_json::from_value(v).unwrap();
+        assert!(old.lesson.cards.iter().all(|c| !c.np_servant));
     }
 
     #[test]

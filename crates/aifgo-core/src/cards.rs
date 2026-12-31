@@ -158,6 +158,48 @@ pub fn choose(hand: &[Card], colors: &[CardType; 3], combo: &Combo, nps: usize) 
     (rest, None)
 }
 
+/// 和 [`choose`] 相同，但優先出 `mates`（和寶具同一位從者的卡）。
+/// 先讓 `mates` 出得最多，再依組合、[`order`] 決定；沒有可用的 `mates` 時就是 [`choose`]。
+pub fn choose_with(
+    hand: &[Card],
+    colors: &[CardType; 3],
+    combo: &Combo,
+    nps: usize,
+    mates: &[usize],
+) -> (Vec<usize>, Option<[CardType; 3]>) {
+    let rest = order(hand, colors);
+    let kind = |slot: usize| hand.iter().find(|c| c.slot == slot && !c.stunned).and_then(|c| c.kind);
+    let is_mate = |slot: usize| mates.contains(&slot) && kind(slot).is_some();
+    if nps >= 3 || !rest.iter().any(|&s| is_mate(s)) {
+        return choose(hand, colors, combo, nps);
+    }
+    let sorted = |mut v: Vec<Option<CardType>>| {
+        v.sort_by_key(|k| k.map(CardType::letter));
+        v
+    };
+    let set_of = |picks: &[usize]| {
+        let have = sorted(picks.iter().map(|&s| kind(s)).collect());
+        combo.0.iter().position(|set| sorted(set[nps..].iter().map(|&k| Some(k)).collect()) == have)
+    };
+    // 最多 10 種選法，全部比一次。越前面的條件越優先
+    let picks = (0u32..1 << rest.len())
+        .filter(|m| m.count_ones() as usize == 3 - nps)
+        .map(|m| (0..rest.len()).filter(|i| m >> i & 1 == 1).collect::<Vec<_>>())
+        .min_by_key(|ranks| {
+            let picks: Vec<usize> = ranks.iter().map(|&i| rest[i]).collect();
+            let useless = picks.iter().filter(|&&s| kind(s).is_none()).count();
+            let others = picks.iter().filter(|&&s| !is_mate(s)).count();
+            (useless, others, set_of(&picks).unwrap_or(usize::MAX), ranks.clone())
+        })
+        .unwrap_or_default();
+    let picks: Vec<usize> = picks.into_iter().map(|i| rest[i]).collect();
+    let set = set_of(&picks).map(|i| combo.0[i]);
+    let mut all = rest;
+    // 選中的在前；兩邊都是同一位的先出，其餘維持原本順序
+    all.sort_by_key(|&s| (!picks.contains(&s), !is_mate(s)));
+    (all, set)
+}
+
 /// 給使用者看的組合名稱。
 pub fn set_name(set: &[CardType; 3]) -> String {
     let [a, b, c] = set;
@@ -253,6 +295,53 @@ mod tests {
         // 暈眩的卡不能用
         assert_eq!(pick("x. x. B. A. Q.", "BBB", 1), (vec![2, 3], String::new()));
         assert_eq!(pick("Q. A. Q. A. A.", "QQA", 1), (vec![0, 1], "QQA".into()));
+    }
+
+    /// `mates` 是和寶具同一位的卡。
+    fn pick_with(cards: &str, combo: &str, nps: usize, mates: &[usize]) -> (Vec<usize>, String) {
+        let combo = Combo::try_from(combo.to_string()).unwrap();
+        let (v, set) = choose_with(&hand(cards), &parse_colors("BAQ").unwrap(), &combo, nps, mates);
+        let mut all = v.clone();
+        all.sort_unstable();
+        assert_eq!(all, [0, 1, 2, 3, 4], "每張卡都要剛好出現一次");
+        (v[..3 - nps].to_vec(), set.map_or(String::new(), |s| set_name(&s)))
+    }
+
+    #[test]
+    fn cards_of_the_np_servant_come_first() {
+        let none = String::new;
+        let hand = "Q+ A. B. A. B-";
+        // 0 張：和原本相同
+        for (combo, nps) in [("", 1), ("BBB", 1), ("BBB>BAQ", 2), ("", 3)] {
+            assert_eq!(pick_with(hand, combo, nps, &[]), pick(hand, combo, nps));
+        }
+        // 1 張：另一張照原本的順序補
+        assert_eq!(pick_with(hand, "", 1, &[3]), (vec![3, 0], none()));
+        // 2 張剛好、3 張要挑：克制與色卡順序
+        assert_eq!(pick_with(hand, "", 1, &[3, 4]), (vec![3, 4], none()));
+        assert_eq!(pick_with(hand, "", 1, &[1, 2, 4]), (vec![2, 1], none()));
+        // 兩個寶具只差一張
+        assert_eq!(pick_with(hand, "", 2, &[1, 4]), (vec![1], none()));
+        // 暈眩的卡不算
+        assert_eq!(pick_with("x. A. B. Q. Q.", "", 1, &[0, 3]), (vec![3, 2], none()));
+        assert_eq!(pick_with("x. A. B. Q. Q.", "", 1, &[0]), (vec![2, 1], none()));
+        assert_eq!(pick_with("x. x. x. Q. A.", "", 1, &[0, 3]), (vec![3, 4], none()));
+    }
+
+    #[test]
+    fn combo_only_decides_between_equal_numbers_of_np_servant_cards() {
+        let three = || "三張 Buster".to_string();
+        // 同一位有三張：挑湊得成的兩張
+        assert_eq!(pick_with("A+ B. B- B+ Q.", "BBB", 1, &[0, 1, 2]), (vec![1, 2], three()));
+        // 只有一張：用別人的卡湊
+        assert_eq!(pick_with("A+ B. Q. B- Q.", "BBB", 1, &[1]), (vec![1, 3], three()));
+        assert_eq!(pick_with("B+ Q. A. B- Q.", "BBB>BAQ", 1, &[2]), (vec![2, 1], "三色".into()));
+        // 湊得成別人的三紅，仍優先同一位
+        assert_eq!(pick_with("B. B. A. Q. A.", "BBB", 1, &[2, 3]), (vec![2, 3], String::new()));
+        // 寶具放不出來時，用來補足的卡也先用同一位的
+        let combo = Combo::try_from("BBB".to_string()).unwrap();
+        let all = choose_with(&hand("A+ B. B- B+ Q."), &parse_colors("BAQ").unwrap(), &combo, 1, &[0, 1, 2]).0;
+        assert_eq!(all, [1, 2, 0, 3, 4]);
     }
 
     #[test]

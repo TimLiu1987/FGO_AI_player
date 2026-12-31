@@ -43,18 +43,27 @@ pub struct Lesson {
     /// 重播時略過的步驟編號，由小到大、不重複。
     #[serde(default)]
     pub skipped: Vec<usize>,
-    /// 各回合指令卡要湊的組合；沒列出的回合不指定。
+    /// 各回合的指令卡偏好；沒列出的回合不指定。
     #[serde(default)]
     pub cards: Vec<TurnCards>,
 }
 
-/// 某一回合指令卡要湊的組合。
+/// 某一回合的指令卡偏好。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnCards {
     /// 和 [`Step::turn`] 一樣從 0 起算。
     pub wave: usize,
     pub turn: usize,
     pub combo: Combo,
+    /// 優先選和寶具同一位從者的卡。
+    #[serde(default)]
+    pub np_servant: bool,
+}
+
+impl TurnCards {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.combo.is_empty() && !self.np_servant
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +163,8 @@ const TEACH: &str = "你是 Fate/Grand Order 周回助手。玩家示範了一�
 - cards：玩家對指令卡顏色的偏好，例如「湊三紅卡」「三 B」「三色卡」。combo 是依序嘗試的組合，寶具也算一張：\
 BBB＝三紅（Buster）、AAA＝三藍（Arts）、QQQ＝三綠（Quick）；BBB>BAQ＝先三紅，湊不到就三色，AAA>ABQ、QQQ>QAB 類推。\
 wave、turn 從 1 起算，0 代表每一波或每一回合。said 是作為依據的說明編號。這類偏好只放 cards，不必放 watch。\
+玩家希望指令卡優先選和寶具同一位從者的，不要放 watch 或 cards，改在 unclear 寫：\
+「請在教學大綱中，該回合的指令卡旁勾選『優先選和寶具同一位從者的卡』」。\
 只說「隨意」不用填；「第一張放寶具」已經在操作步驟裡，不必填，也不必列入 unclear。
 - unclear：看不懂、互相矛盾、或這些規則表達不了的要求。使用蘋果、令咒、聖晶石的要求一律放這裡，程式不會執行。
 - 沒提到的事不要自行補充。summary 與 instruction 用繁體中文。
@@ -176,7 +187,7 @@ impl Lesson {
         for (i, step) in self.steps.iter().enumerate() {
             let Some(at) = step.turn else { continue };
             if open.as_ref().is_none_or(|o| o.0 != at) {
-                if let Some(((w, t), turn)) = open.replace((at, Turn { combo: self.combo(at), ..Default::default() })) {
+                if let Some(((w, t), turn)) = open.replace((at, self.cards_at(at))) {
                     s.set(w, t, turn);
                 }
             }
@@ -198,8 +209,10 @@ impl Lesson {
         s
     }
 
-    fn combo(&self, (wave, turn): (usize, usize)) -> Combo {
-        self.cards.iter().find(|c| (c.wave, c.turn) == (wave, turn)).map(|c| c.combo.clone()).unwrap_or_default()
+    /// 只有指令卡偏好的回合。
+    fn cards_at(&self, (wave, turn): (usize, usize)) -> Turn {
+        let c = self.cards.iter().find(|c| (c.wave, c.turn) == (wave, turn));
+        c.map_or_else(Turn::default, |c| Turn { combo: c.combo.clone(), np_servant: c.np_servant, ..Default::default() })
     }
 
     /// 示範中有的回合，依序且不重複。
@@ -217,9 +230,11 @@ impl Lesson {
             .map(|at| {
                 let matching = rules.iter().filter(|r| covers((r.wave, r.turn), at));
                 let rule = matching.max_by_key(|r| ((r.wave > 0) as u8 + (r.turn > 0) as u8, r.wave > 0));
-                TurnCards { wave: at.0, turn: at.1, combo: rule.map_or_else(|| self.combo(at), |r| r.combo.clone()) }
+                let old = self.cards_at(at);
+                let combo = rule.map_or(old.combo, |r| r.combo.clone());
+                TurnCards { wave: at.0, turn: at.1, combo, np_servant: old.np_servant }
             })
-            .filter(|c| !c.combo.is_empty())
+            .filter(|c| !c.is_empty())
             .collect()
     }
 
@@ -360,6 +375,7 @@ const ADVISE: &str = "你是 Fate/Grand Order 周回助手，正在重播玩家�
 a b c＝1 號從者的三個技能，d e f＝2 號，g h i＝3 號；j k l＝御主技能；技能後接 1–3 指定我方目標。
 4 5 6＝1、2、3 號從者的寶具；n1、n2 寫在寶具前，代表先出幾張指令卡。
 [BBB]＝指令卡要湊的顏色偏好（B、A、Q），寫在最後；不用調整就不寫，會沿用原定的。
+[S]＝指令卡優先選和寶具同一位從者的，寫在最後，可和 [BBB] 並用；不寫也會沿用原定的。
 x13＝前排 1 換後排 3；t1 t2 t3＝鎖定敵人。0＝不放技能與寶具，只出指令卡。
 
 decision：
@@ -512,9 +528,9 @@ mod tests {
     fn card_combos_join_the_script() {
         let mut l = tapped(&["abbccc24", "abch14", "f2deeee2gj5"]);
         l.skipped = l.repeated_taps();
-        let set = |wave, combo: &str| TurnCards { wave, turn: 0, combo: Combo::try_from(combo.to_string()).unwrap() };
+        let set = |wave, combo: &str| TurnCards { wave, turn: 0, combo: Combo::try_from(combo.to_string()).unwrap(), np_servant: wave == 1 };
         l.cards = vec![set(0, "BBB"), set(1, "BBB"), set(2, "BBB>BAQ")];
-        assert_eq!(l.script().to_string(), "abc24[BBB],#,abch14[BBB],#,f2de2gj5[BBB>BAQ]");
+        assert_eq!(l.script().to_string(), "abc24[BBB],#,abch14[BBB][S],#,f2de2gj5[BBB>BAQ]");
     }
 
     #[test]
