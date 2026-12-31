@@ -10,7 +10,8 @@ interface DeviceStatus {
   preview: string;
 }
 interface Stats { runs: number; max_runs: number; wave: number; turn: number; apples: string }
-interface Finished { message: string; runs: number | null; profile: string | null }
+/** `no_vision` 是出發前檢查確定模型不能看圖的原因。 */
+interface Finished { message: string; runs: number | null; profile: string | null; no_vision: string | null }
 interface Watch { wave: number; turn: number; when: "before_skills" | "before_attack"; instruction: string; said: number | null }
 interface Spoken { start: number; end: number; text: string; edited: boolean }
 interface Step {
@@ -118,7 +119,7 @@ function read(): Settings {
     profile: field("profile").value,
     ai_provider: field("ai_provider").value,
     ai_url: field("ai_url").value.trim(),
-    ai_model: (modelBox.value === CUSTOM ? customBox : modelBox).value.trim(),
+    ai_model: chosenModel(),
   };
 }
 
@@ -229,9 +230,9 @@ function showAiFields() {
 }
 
 /** 沒選供應商時為 null。 */
-function aiConfig() {
-  const { ai_provider, ai_model, ai_url } = read();
-  return ai_provider ? { provider: ai_provider, model: ai_model, base_url: ai_url } : null;
+function aiConfig(model = chosenModel()) {
+  const { ai_provider, ai_url } = read();
+  return ai_provider ? { provider: ai_provider, model, base_url: ai_url } : null;
 }
 
 function setAiStatus(message: string, bad = false) {
@@ -249,7 +250,8 @@ function aiTask(message: string) {
   };
 }
 
-interface Model { id: string; vision: boolean }
+/** `vision` 是供應商標示或推測的結果；null 是不知道。 */
+interface Model { id: string; vision: boolean | null }
 interface Vision { result: "yes" | "no" | "failed"; reason?: string }
 
 const CUSTOM = "__custom__";
@@ -260,10 +262,14 @@ const customBox = input("ai_custom");
 let models: Model[] = [];
 /** 換供應商或網址後加一，較晚回來的舊清單就不採用。 */
 let listing = 0;
+/** 原本選的模型不能看圖而被取消時的提示，選好新模型前都要看得到。 */
+let dropped = "";
 
-const visionKey = (model: string) => {
-  const { ai_provider, ai_url } = read();
-  return JSON.stringify([ai_provider, ai_provider === "local" ? ai_url.replace(/\/+$/, "") : "", model]);
+/** 實測結果的 key；不帶模型時是同一個供應商（與網址）的共同開頭。 */
+const visionKey = (...model: string[]) => {
+  const provider = field("ai_provider").value;
+  const url = provider === "local" ? field("ai_url").value.trim().replace(/\/+$/, "") : "";
+  return JSON.stringify([provider, url, ...model]);
 };
 /** 實測過能不能看圖的模型。 */
 function tested(): Record<string, boolean> {
@@ -273,25 +279,49 @@ function tested(): Record<string, boolean> {
     return {};
   }
 }
+/** 能不能看圖：以實測為準，其次看清單；都沒有時是 null。 */
+const sees = (id: string) => tested()[visionKey(id)] ?? models.find((m) => m.id === id)?.vision ?? null;
 
-/** 重畫選單。清單裡沒有的模型也會列出並保持選取；還不知道能不能看圖時不放進任何一組。 */
-function showModels(selected = read().ai_model, custom = modelBox.value === CUSTOM) {
-  const listed = new Map(models.map((m) => [m.id, m.vision]));
-  const known = tested();
-  const ids = [...listed.keys()];
-  if (selected && !custom && !listed.has(selected)) ids.unshift(selected);
-  const options = (vision?: boolean) =>
-    ids.filter((id) => (known[visionKey(id)] ?? listed.get(id)) === vision).map((id) => new Option(id, id));
-  const group = (label: string, own: Node[]) => (own.length ? [el("optgroup", { label }, ...own)] : []);
+/** 選單或輸入框裡的名稱，不管能不能用。 */
+const enteredModel = () => (modelBox.value === CUSTOM ? customBox : modelBox).value.trim();
+/** 可以使用的模型；確定不能看圖的不算已選擇。 */
+function chosenModel() {
+  const id = enteredModel();
+  return id && sees(id) !== false ? id : "";
+}
+
+/** 重畫選單，只列可以看圖的模型。選用中的模型還不確定時也會列出；確定不能看圖就取消選取。 */
+function showModels(selected = enteredModel(), custom = modelBox.value === CUSTOM) {
+  if (!custom && selected && sees(selected) === false) {
+    dropped = `之前選的「${selected}」不能看圖，請重新選擇模型。`;
+    selected = "";
+  }
+  const ids = models.map((m) => m.id);
+  // 清單裡沒有，但實測可以看圖的
+  const start = `${visionKey().slice(0, -1)},`;
+  const extra = Object.entries(tested()).filter(([k, ok]) => ok && k.startsWith(start)).map(([k]) => JSON.parse(k)[2] as string);
+  ids.unshift(...extra.filter((id) => !ids.includes(id)));
+  if (!custom && selected && !ids.includes(selected)) ids.unshift(selected);
   modelBox.replaceChildren(
     new Option("請選擇模型", ""),
-    ...options(),
-    ...group("可以看圖", options(true)),
-    ...group("不能看圖（只能整理說明）", options(false)),
+    ...ids.filter((id) => sees(id) || (!custom && id === selected)).map((id) => new Option(id, id)),
     new Option("自行輸入…", CUSTOM),
   );
   modelBox.value = custom ? CUSTOM : selected;
   customBox.hidden = !custom;
+  if (chosenModel()) dropped = "";
+}
+
+/** 讀取清單的結果。 */
+function listSummary() {
+  const shown = models.filter((m) => sees(m.id)).length;
+  const hidden = models.length - shown;
+  if (!shown) {
+    const none = models.length ? `清單裡的 ${hidden} 個模型都不能看圖，或查不到能不能看圖，所以沒有列出` : "清單是空的";
+    return `連線正常，但${none}。請選「自行輸入…」填入模型名稱，會自動測試能不能看圖`;
+  }
+  const rest = hidden ? `（另有 ${hidden} 個不能看圖或無法確認，沒有列出）` : "";
+  return `連線正常，共 ${shown} 個可以看圖的模型${rest}${chosenModel() ? "" : "，請選擇模型"}`;
 }
 
 async function loadModels(prefix = "") {
@@ -304,33 +334,49 @@ async function loadModels(prefix = "") {
     if (mine !== listing) return;
     models = found;
     showModels();
-    say(`連線正常，共 ${models.length} 個模型${read().ai_model ? "" : "，請選擇模型"}`);
+    save();
+    say(`${dropped}${listSummary()}`, !!dropped || !models.some((m) => sees(m.id)));
   } catch (e) {
     if (mine === listing) say(`${prefix}${e}`, true);
   }
 }
 
-/** 傳一張色塊圖測試目前的模型，並記住結果。 */
-async function testModel() {
-  const ai = aiConfig();
-  if (!ai?.model) return;
-  const key = visionKey(ai.model);
-  const say = aiTask(`正在測試「${ai.model}」能不能看圖…`);
+function rememberVision(key: string, ok: boolean) {
+  localStorage.setItem(VISION_STORE, JSON.stringify({ ...tested(), [key]: ok }));
+}
+
+/** 重新輸入或改用選單後加一，較晚回來的舊結果就不能改變選取。 */
+let testing = 0;
+/** 傳一張色塊圖測試自行輸入的模型，並記住結果。選單裡的模型已經篩選過，不必測試。 */
+async function testCustom() {
+  const mine = ++testing;
+  const model = customBox.value.trim();
+  const ai = aiConfig(model);
+  if (!ai || !model) return;
+  const key = visionKey(model);
+  const say = aiTask(`正在測試「${model}」能不能看圖…`);
   const v = await invoke<Vision>("test_vision", { ai }).catch((e): Vision => ({ result: "failed", reason: String(e) }));
-  if (v.result === "failed") return say(`無法測試「${ai.model}」能不能看圖，出發前會再測一次：${v.reason}`, true);
-  localStorage.setItem(VISION_STORE, JSON.stringify({ ...tested(), [key]: v.result === "yes" }));
-  const { ai_model } = read();
-  // 自行輸入的模型測試完就放進選單；已經改選別的則只更新分組
-  if (visionKey(ai_model) === key) showModels(ai_model, false);
+  const current = visionKey(enteredModel()) === key;
+  // 等待時改從選單選了同一個模型：以使用者的選擇為準，出發前會再確認
+  if (mine !== testing && current) return;
+  if (v.result === "failed") {
+    const next = chosenModel() ? "出發前會再測一次" : "先前的資料顯示它不能看圖，所以還沒選用";
+    return say(`無法測試「${model}」能不能看圖，${next}：${v.reason}`, true);
+  }
+  rememberVision(key, v.result === "yes");
+  // 確認可以看圖後放進選單；不能看圖時保留文字，方便修改
+  if (v.result === "yes" && current) showModels(model, false);
   else showModels();
-  if (v.result === "yes") say(`「${ai.model}」可以看圖`);
-  else say(`「${ai.model}」不能看圖，只能用來整理說明（${v.reason}）`, true);
+  save();
+  if (v.result === "yes") say(`「${model}」可以看圖`);
+  else say(`「${model}」不能看圖，請修改名稱或選擇其他模型（${v.reason}）`, true);
 }
 
 field("ai_provider").addEventListener("change", () => {
   const { ai_provider } = read();
   listing++;
   models = [];
+  dropped = "";
   customBox.value = "";
   input("ai_key").value = "";
   showModels(ai_provider === "claude" ? "claude-opus-5-6" : "", false);
@@ -343,18 +389,18 @@ field("ai_url").addEventListener("change", () => {
   listing++;
   models = [];
   showModels();
-  aiTask("網址已更改，請按「讀取清單」");
+  aiTask(`${dropped}網址已更改，請按「讀取清單」`);
 });
 modelBox.addEventListener("change", () => {
   const custom = modelBox.value === CUSTOM;
   customBox.hidden = !custom;
+  testing++;
   aiTask("");
   if (custom) customBox.focus();
-  else void testModel();
 });
 customBox.addEventListener("change", () => {
   aiTask("");
-  void testModel();
+  void testCustom();
 });
 $("save-key").addEventListener("click", async () => {
   const key = input("ai_key");
@@ -758,6 +804,11 @@ async function interpret(name: string) {
     field("ai_provider").focus();
     return;
   }
+  if (!ai.model) {
+    addLog("請先在左側選擇可以看圖的模型");
+    modelBox.focus();
+    return;
+  }
   const waiting = el("p", { className: "note", textContent: "AI 正在整理你的說明…" });
   waiting.setAttribute("role", "status");
   review.replaceChildren(el("h2", { textContent: name }), waiting);
@@ -906,6 +957,8 @@ form.addEventListener("change", async (e) => {
     }
   }
 });
+/** 最近一次開始時用的模型。 */
+let started = { model: "", key: "" };
 form.addEventListener("submit", async (e) => {
   e.preventDefault();
   setRunning(true);
@@ -925,7 +978,9 @@ form.addEventListener("submit", async (e) => {
     const limit = (f: (typeof FRUITS)[number]) => (rest[`unlimited_${f}`] ? "unlimited" : rest[`${f}_apples`]);
     const apples = Object.fromEntries(FRUITS.map((f) => [`${f}_apples`, rest[`use_${f}`] ? limit(f) : 0]));
     const config = { server, max_runs, support, script, color_order, skip_story, dry_run, ...apples };
-    await invoke("start", { serial, config, profile: profile || null, ai: aiConfig() });
+    const ai = aiConfig();
+    started = { model: ai?.model ?? "", key: visionKey(ai?.model ?? "") };
+    await invoke("start", { serial, config, profile: profile || null, ai });
     addLog(dry_run ? "開始試跑" : `開始刷關，共 ${max_runs} 場`);
   } catch (err) {
     addLog(String(err));
@@ -967,6 +1022,13 @@ void listen<Finished>("finished", async ({ payload: f }) => {
   progress.textContent = "";
   // 刷關流程會自己記錄停止原因
   addLog(f.runs === null ? f.message : `共完成 ${f.runs} 場`);
+  if (f.no_vision !== null) {
+    const current = visionKey(enteredModel()) === started.key;
+    rememberVision(started.key, false);
+    showModels();
+    save();
+    if (current) aiTask("")(`「${started.model}」不能看圖，請重新選擇模型（${f.no_vision}）`, true);
+  }
   if (f.profile) {
     $("teach-form").hidden = true;
     input("demo_name").value = "";
@@ -977,5 +1039,9 @@ void listen<Finished>("finished", async ({ payload: f }) => {
 
 const saved = load();
 showAiFields();
+if (dropped) {
+  save();
+  setAiStatus(dropped, true);
+}
 void loadProfiles(saved.profile);
 void check();

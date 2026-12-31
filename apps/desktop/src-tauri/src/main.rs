@@ -41,6 +41,8 @@ struct Finished {
     runs: Option<u32>,
     /// 剛錄好的示範。
     profile: Option<String>,
+    /// 出發前的檢查確定模型不能看圖時的原因。
+    no_vision: Option<String>,
 }
 
 fn preview(shot: &RgbImage) -> String {
@@ -142,13 +144,13 @@ fn start(
         let log = |m| drop(app.emit("log", m));
         let ai = match aifgo_ai::ready(profile.as_ref(), || ai.map(with_key).transpose(), &cancel, log) {
             Ok(ai) => ai,
-            Err(e) => return fail(e),
+            Err(e) => return Finished { no_vision: e.no_vision, ..fail(e.message) },
         };
         let clock = Box::new(SystemClock::default());
         match Runner::new(Box::new(dev), clock, config, profile, cancel, Box::new(event_sink(app))) {
             Ok(r) => {
                 let (reason, runs) = r.with_ai(ai).run();
-                Finished { message: reason.message(), runs: Some(runs), profile: None }
+                Finished { message: reason.message(), runs: Some(runs), ..Default::default() }
             }
             Err(e) => fail(e.message()),
         }
@@ -266,7 +268,7 @@ fn start_demo(app: AppHandle, job: State<'_, Job>, serial: String, server: Serve
                 for w in d.warnings {
                     let _ = app.emit("log", format!("注意：{w}"));
                 }
-                Finished { message: format!("已學會「{}」", name.trim()), runs: None, profile: Some(name.trim().into()) }
+                Finished { message: format!("已學會「{}」", name.trim()), profile: Some(name.trim().into()), ..Default::default() }
             }
             Err(message) => Finished { message, ..Default::default() },
         }

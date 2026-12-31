@@ -88,13 +88,27 @@ fn refuses_image(f: &Failure, model: &str) -> bool {
     matches!(f.status, Some(400 | 404 | 415 | 422)) && ["image", "vision", "modalit", "multimodal"].iter().any(|w| text.contains(w))
 }
 
+/// 出發前的檢查沒有通過。
+#[derive(Debug, PartialEq)]
+pub struct NotReady {
+    pub message: String,
+    /// 確定模型不能看圖時的原因；測試本身失敗時是 `None`。
+    pub no_vision: Option<String>,
+}
+
+impl From<String> for NotReady {
+    fn from(message: String) -> Self {
+        Self { message, no_vision: None }
+    }
+}
+
 /// 出發前的檢查：打法有注意事項時，確認 AI 真的能看圖，再回傳連線。沒有注意事項時完全不碰 AI 與 key。
 pub fn ready(
     profile: Option<&Profile>,
     cfg: impl FnOnce() -> Result<Option<AiConfig>, String>,
     cancel: &AtomicBool,
     log: impl FnOnce(String),
-) -> Result<Option<Box<dyn Ai>>, String> {
+) -> Result<Option<Box<dyn Ai>>, NotReady> {
     // 還沒確認說明的打法本來就不能刷，由刷關流程說明原因
     if !profile.is_some_and(|p| !p.watch.is_empty() && !p.needs_review()) {
         return Ok(None);
@@ -113,19 +127,22 @@ pub fn ready(
     });
     let (client, vision) = loop {
         if cancel.load(Ordering::Relaxed) {
-            return Err(StopReason::Cancelled.message());
+            return Err(StopReason::Cancelled.message().into());
         }
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(done) => break done,
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return Err(stop("但看圖測試發生程式內部錯誤".into())),
+            Err(RecvTimeoutError::Disconnected) => return Err(stop("但看圖測試發生程式內部錯誤".into()).into()),
         }
     };
     match vision {
         Vision::Yes => Ok(Some(Box::new(client))),
-        Vision::No(e) => Err(stop(format!("但「{model}」不能看圖。請改選「可以看圖」的模型，或刪除大綱裡的注意事項。（{e}）"))),
+        Vision::No(e) => Err(NotReady {
+            message: stop(format!("但「{model}」不能看圖。請改選可以看圖的模型，或刪除大綱裡的注意事項。（{e}）")),
+            no_vision: Some(e),
+        }),
         Vision::Failed(e) => {
-            Err(stop(format!("但無法確認「{model}」能不能看圖。請檢查網路、API key、模型名稱與用量，再試一次。（{e}）")))
+            Err(stop(format!("但無法確認「{model}」能不能看圖。請檢查網路、API key、模型名稱與用量，再試一次。（{e}）")).into())
         }
     }
 }
@@ -224,11 +241,13 @@ mod tests {
     fn notes_require_a_model_that_sees() {
         let go = AtomicBool::new(false);
         let p = profile(true);
-        let run = |s: &Server| ready(Some(&p), || Ok(Some(s.config("m"))), &go, |_| {}).map(|ai| ai.is_some());
+        let run = |s: &Server| ready(Some(&p), || Ok(Some(s.config("my-model"))), &go, |_| {}).map(|ai| ai.is_some());
         assert_eq!(run(&Server::start(sees)), Ok(true));
-        assert!(run(&Server::start(|_, _| (400, json!({ "error": "no image support" })))).unwrap_err().contains("不能看圖"));
-        assert!(run(&Server::start(|_, _| (429, json!({})))).unwrap_err().contains("無法確認"));
-        assert!(ready(Some(&p), || Ok(None), &go, |_| {}).is_err());
+        let blind = run(&Server::start(|_, _| (400, json!({ "error": "no image support" })))).unwrap_err();
+        assert!(blind.message.contains("請改選可以看圖的模型") && blind.no_vision.unwrap().contains("no image support"));
+        let failed = run(&Server::start(|_, _| (429, json!({})))).unwrap_err();
+        assert!(failed.message.contains("無法確認") && failed.no_vision.is_none());
+        assert_eq!(ready(Some(&p), || Ok(None), &go, |_| {}).err().unwrap().no_vision, None);
     }
 
     #[test]

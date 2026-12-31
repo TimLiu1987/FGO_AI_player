@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 mod keys;
 mod vision;
 pub use keys::{load_key, save_key};
-pub use vision::{ready, test_vision, Vision};
+pub use vision::{ready, test_vision, NotReady, Vision};
 
 /// 本地模型可能要先載入，所以給得比較寬。
 const TIMEOUT: Duration = Duration::from_secs(180);
@@ -68,8 +68,8 @@ pub fn connect(cfg: AiConfig) -> Result<Box<dyn Ai>, String> {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Model {
     pub id: String,
-    /// 能不能看圖。供應商沒有明說時是推測，以 [`test_vision`] 的結果為準。
-    pub vision: bool,
+    /// 能不能看圖，來自供應商的標示或推測；`None` 是不知道。以 [`test_vision`] 的結果為準。
+    pub vision: Option<bool>,
 }
 
 /// 列出這把 key 或這個端點可用的模型，同時當作連線測試。
@@ -85,7 +85,7 @@ pub fn list_models(cfg: &AiConfig) -> Result<Vec<Model>, String> {
             let v = get(&format!("{}/models", cfg.base()), "authorization", &bearer(&cfg.key)).map_err(|f| f.message)?;
             let ids: Vec<&str> = items(&v["data"]).filter_map(|m| m["id"].as_str()).filter(|m| !m.contains("embed")).collect();
             let sees = local_vision(cfg, &ids);
-            Ok(ids.iter().map(|&id| Model { id: id.into(), vision: sees.get(id) == Some(&true) }).collect())
+            Ok(ids.iter().map(|&id| Model { id: id.into(), vision: sees.get(id).copied() }).collect())
         }
     }
 }
@@ -99,12 +99,12 @@ fn claude_models(client: &anthropic::Client) -> Result<Vec<Model>, String> {
     let params = anthropic::types::models::ModelListParams::new().limit(1000);
     let page = runtime()?.block_on(async { client.models().list(params).await }).map_err(|e| e.to_string())?;
     let sees = |m: &anthropic::types::models::ModelInfo| m.capabilities.as_ref().is_none_or(|c| c.image_input.supported);
-    Ok(page.data.into_iter().map(|m| Model { vision: sees(&m), id: m.id }).collect())
+    Ok(page.data.into_iter().map(|m| Model { vision: Some(sees(&m)), id: m.id }).collect())
 }
 
 /// Gemini 的清單沒有輸入類型，只能從名稱判斷。
 fn gemini_models(v: &Value) -> Vec<Model> {
-    // 產生語音、圖片、影片、音樂，或即時對話、嵌入、操作電腦等專用模型，兩種用途都不適合
+    // 產生語音、圖片、影片、音樂，或即時對話、嵌入、操作電腦等專用模型，都不適合
     const SPECIAL: [&str; 12] =
         ["tts", "image", "imagen", "audio", "live", "embedding", "veo", "lyria", "aqa", "banana", "computer", "robotics"];
     items(&v["models"])
@@ -112,7 +112,7 @@ fn gemini_models(v: &Value) -> Vec<Model> {
         .filter_map(|m| m["name"].as_str())
         .map(|n| n.trim_start_matches("models/"))
         .filter(|n| !n.split('-').any(|part| SPECIAL.contains(&part)))
-        .map(|n| Model { id: n.into(), vision: n.starts_with("gemini-") })
+        .map(|n| Model { id: n.into(), vision: n.starts_with("gemini-").then_some(true) })
         .collect()
 }
 
@@ -453,8 +453,8 @@ mod tests {
         assert_eq!(c.ask(&ask()).unwrap(), "{\"a\":1}");
     }
 
-    fn model(id: &str, vision: bool) -> Model {
-        Model { id: id.into(), vision }
+    fn model(id: &str, vision: impl Into<Option<bool>>) -> Model {
+        Model { id: id.into(), vision: vision.into() }
     }
 
     #[test]
@@ -502,7 +502,7 @@ mod tests {
             // 只比對完整片段
             m("gemini-9-lively", "generateContent"),
         ] });
-        assert_eq!(gemini_models(&v), [model("gemini-2.5-flash", true), model("gemma-3-27b-it", false), model("gemini-9-lively", true)]);
+        assert_eq!(gemini_models(&v), [model("gemini-2.5-flash", true), model("gemma-3-27b-it", None), model("gemini-9-lively", true)]);
         assert!(gemini_models(&json!({})).is_empty());
     }
 
@@ -542,14 +542,14 @@ mod tests {
             "/api/show" if body["model"] == "b" => (200, json!({ "capabilities": ["completion", "vision"] })),
             _ => (404, json!({ "error": "not found" })),
         });
-        assert_eq!(models, [model("a", false), model("b", true)]);
+        assert_eq!(models, [model("a", None), model("b", true)]);
         assert_eq!(paths.iter().filter(|p| *p == "/api/show").count(), 2);
     }
 
     #[test]
     fn unknown_local_server_still_lists_models() {
         let (models, paths) = local_models(|_, _| (404, json!({})));
-        assert_eq!(models, [model("a", false), model("b", false)]);
+        assert_eq!(models, [model("a", None), model("b", None)]);
         assert!(!paths.iter().any(|p| p == "/api/show"));
     }
 }

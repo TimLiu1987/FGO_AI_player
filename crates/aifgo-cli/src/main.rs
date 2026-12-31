@@ -284,7 +284,12 @@ fn main() -> Result<()> {
         }
         Cmd::Models { ai } => {
             for m in aifgo_ai::list_models(&ai.required()?).map_err(anyhow::Error::msg)? {
-                println!("{}（{}）", m.id, if m.vision { "可以看圖" } else { "不能看圖" });
+                let vision = match m.vision {
+                    Some(true) => "可以看圖",
+                    Some(false) => "不能看圖",
+                    None => "不確定能不能看圖",
+                };
+                println!("{}（{vision}）", m.id);
             }
         }
         Cmd::Run { runs, script, colors, profile, dry_run, apples, ai, first_support, skip_story, save_last, record } => {
@@ -314,7 +319,7 @@ fn main() -> Result<()> {
             let c = cancel.clone();
             ctrlc::set_handler(move || c.store(true, Ordering::Relaxed))?;
             let ai = aifgo_ai::ready(profile.as_ref(), || ai.config().map_err(|e| e.to_string()), &cancel, |m| println!("{m}"))
-                .map_err(anyhow::Error::msg)?;
+                .map_err(|e| anyhow::Error::msg(e.message))?;
             if let Some(d) = &record {
                 std::fs::create_dir_all(d).with_context(|| d.display().to_string())?;
             }
