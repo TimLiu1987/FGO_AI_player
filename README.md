@@ -1,6 +1,6 @@
 # AiFGO
 
-自動刷 Fate/Grand Order 關卡的 Mac App，支援日版與台版，透過 BlueStacks 操作遊戲。你可以自己打一場示範給它看，之後讓它照著刷，也可以手動寫戰鬥腳本。
+自動刷 Fate/Grand Order 關卡的 Mac 與 Windows App，支援日版與台版，透過 BlueStacks 操作遊戲。你可以自己打一場示範給它看，之後讓它照著刷，也可以手動寫戰鬥腳本。
 
 > 自動操作可能違反遊戲條款，帳號有被停權的風險，請自行評估。
 
@@ -8,10 +8,14 @@
 
 ### 需要準備
 
-- Apple 晶片（M 系列）的 Mac，macOS 26 以上
-- 已安裝在「應用程式」的 BlueStacks，並在裡面裝好日版或台版 FGO
+- 以下其中一種電腦：
+  - Apple 晶片（M 系列）的 Mac，macOS 26 以上，BlueStacks 安裝在「應用程式」
+  - Windows 10 或 11（64 位元），BlueStacks 5
+- 在 BlueStacks 裡裝好日版或台版 FGO
 
 ### 1. 安裝 App
+
+#### Mac
 
 1. 到[下載頁面](https://github.com/TimLiu1987/FGO_AI_player/releases)，下載檔名結尾為 `macos-arm64.zip` 的檔案。
 2. 解壓縮，把 AiFGO 拖到「應用程式」資料夾。
@@ -20,6 +24,14 @@
 5. 再次出現警告時確認打開，需要時輸入 Mac 的登入密碼。之後就能正常開啟。
 
 「強制打開」按鈕只在嘗試打開 App 後約一小時內出現，找不到時請再打開一次 AiFGO。詳見 [Apple 的說明](https://support.apple.com/zh-tw/102445)。
+
+#### Windows
+
+1. 到[下載頁面](https://github.com/TimLiu1987/FGO_AI_player/releases)，下載檔名結尾為 `windows-x64-setup.exe` 的檔案。
+2. 執行安裝檔，不需要系統管理員權限。這個 App 沒有程式碼簽章，可能會出現「Windows 已保護您的電腦」。確定檔案是從上面的頁面下載的，再按「其他資訊 → 仍要執行」。
+3. 從開始功能表打開 AiFGO。
+
+打法存在 `%APPDATA%\app.aifgo.desktop\profiles`，更新版本時會保留。解除安裝時，不要勾選刪除應用程式資料，打法才會留下。
 
 ### 2. 設定 BlueStacks
 
@@ -103,7 +115,7 @@ ADB 開啟時，其他程式也可能透過它控制模擬器，不刷關時建�
 - 打法有注意事項時，每次按「開始」（包含試跑）都會先傳色塊圖測試，不能看圖或測試失敗就不出發，並說明原因。確定不能看圖的模型會從選單移除，要重新選擇。測試會用到少量 AI 用量。
 - 有注意事項的回合，AI 會看戰鬥畫面，決定照做、調整操作或停止。AI 沒有回應時，會停在戰鬥中，不自行猜測。
 - 整理說明時，會傳送操作步驟與說明文字；有注意事項的回合，會傳送戰鬥截圖、原定操作與注意事項。內容只傳給你選的 AI。
-- API key 存在 macOS 的鑰匙圈。
+- API key 存在 macOS 的鑰匙圈，或 Windows 的認證管理員。
 - Claude 預設使用 `claude-opus-5-6`，這個模型要求資料保留 30 天。
 
 ### 手動寫戰鬥腳本
@@ -140,11 +152,21 @@ ADB 開啟時，其他程式也可能透過它控制模擬器，不刷關時建�
 
 程式不會使用聖晶石或令咒，也不會使用沒有勾選的果實。AI 只能選擇技能、寶具、指令卡顏色、換人與鎖定敵人，不能直接點擊畫面。
 
+### 回報問題
+
+1. 出錯後，按右上角「匯出錯誤紀錄」。檔案會存到「下載」資料夾，檔名是 `AiFGO-log-<版本>-<時間>.zip`。
+2. 把檔案傳給開發者，並說明當時在做什麼、預期會怎樣。
+
+- 檔案包含最近一次執行，以及之前最近兩次異常結束的執行：執行紀錄、設定、打法、點擊位置、最後幾張與點擊當下的遊戲截圖，還有系統、adb 與模擬器的版本。
+- **截圖看得到你的玩家名稱，以及助戰列表上其他玩家的名稱**，請只傳給信任的人，不要公開張貼。
+- 不包含 API key，路徑裡的電腦使用者名稱會寫成 `~`。
+- 紀錄只存在你的電腦，AiFGO 不會自動上傳。最多保留最近 20 次執行，位於 Windows 的 `%LOCALAPPDATA%\app.aifgo.desktop\logs`，或 Mac 的 `~/Library/Logs/app.aifgo.desktop`。
+
 ### 常見問題
 
 | 看到的訊息 | 怎麼處理 |
 |---|---|
-| 找不到 adb | 確認 BlueStacks 已安裝在「應用程式」資料夾。 |
+| 找不到 adb | Mac：確認 BlueStacks 已安裝在「應用程式」資料夾。Windows：確認已安裝 BlueStacks 5。 |
 | 裝置…沒有連線或尚未授權 | 確認 BlueStacks 正在執行、ADB 已開啟，且「ADB 位址」正確。 |
 | 模擬器拒絕點擊指令 | 在 BlueStacks 的「設定 → 進階」開啟 ADB，再重試。 |
 | 目前只支援橫向 16:9 | 把 BlueStacks 的解析度改為 1920x1080。 |
@@ -158,7 +180,8 @@ ADB 開啟時，其他程式也可能透過它控制模擬器，不刷關時建�
 ### 需要的工具
 
 - Rust、Node.js、pnpm
-- Xcode Command Line Tools
+- Mac：Xcode Command Line Tools
+- Windows：Visual Studio 或 Build Tools 的「使用 C++ 的桌面開發」
 
 ### 執行桌面 App
 
@@ -171,13 +194,23 @@ pnpm tauri dev
 
 ### 打包
 
-先在 `apps/desktop` 執行過 `pnpm install`，再從專案根目錄執行：
+先在 `apps/desktop` 執行過 `pnpm install`，再從專案根目錄執行。
+
+Mac：
 
 ```sh
 scripts/release.sh
 ```
 
 腳本會打包 App，檢查簽章、最低系統版本與是否殘留本機路徑，最後產生 `target/AiFGO-<版本>-macos-<架構>.zip` 並印出 SHA-256。App 位於 `target/release/bundle/macos/AiFGO.app`，使用 ad-hoc 簽章，沒有經過公證。只需要 App 時，可在 `apps/desktop` 執行 `pnpm tauri build`，但這樣不會做上述檢查，執行檔也會含有本機路徑，請勿公開。
+
+Windows：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\release.ps1
+```
+
+腳本會打包安裝檔，檢查執行檔是否殘留本機路徑，最後產生 `target\AiFGO-<版本>-windows-x64-setup.exe` 並印出 SHA-256。安裝檔沒有程式碼簽章。
 
 ### 命令列版
 
@@ -203,7 +236,7 @@ cargo run --bin aifgo -- run --profile 90.json --dry-run
 cargo run --bin aifgo -- interpret 90.json --ai local --model <模型> --apply
 ```
 
-不用 AI 整理說明時，改用 `interpret 90.json --discard`。刷關時加上 `--gold-apples 3`，體力不足時最多使用 3 顆金蘋果，寫 `unlimited` 則不限數量；其他果實用 `--copper-apples`、`--blue-apples`、`--silver-apples`。API key 可用環境變數 `AIFGO_AI_KEY` 提供，沒設定時會讀取桌面 App 存在鑰匙圈的 key。
+不用 AI 整理說明時，改用 `interpret 90.json --discard`。刷關時加上 `--gold-apples 3`，體力不足時最多使用 3 顆金蘋果，寫 `unlimited` 則不限數量；其他果實用 `--copper-apples`、`--blue-apples`、`--silver-apples`。API key 可用環境變數 `AIFGO_AI_KEY` 提供，沒設定時會讀取桌面 App 存的 key。
 
 ### 測試
 
@@ -220,6 +253,13 @@ cargo test --workspace
 - `crates/aifgo-cli`：命令列工具
 - `apps/desktop`：Tauri 桌面 App
 - `scripts`：打包
+
+### 看使用者傳來的錯誤紀錄
+
+- `app.log`：程式啟動、關閉、介面錯誤與 AI 測試。沒有「關閉」就再次啟動，代表程式當掉或被強制結束。
+- `<日期>-<時間>-run` 或 `-demo`：一次刷關或示範。裡面的 `log.txt` 是完整經過；沒有 `ok` 檔代表異常結束。
+- `last.jpg` 是最後的完整畫面，可以用 `cargo run --bin aifgo -- detect --file last.jpg` 重跑辨識。
+- 其他圖檔以截圖時間命名，`-tap.jpg` 是點擊當下的畫面。`profile.json` 是當時使用的打法。
 
 ### 授權與素材
 

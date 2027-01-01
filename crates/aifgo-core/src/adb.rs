@@ -15,6 +15,29 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 const BLUESTACKS_MAC: &str = "/Applications/BlueStacks.app/Contents/MacOS/hd-adb";
 const BLUESTACKS_WIN: &str = r"C:\Program Files\BlueStacks_nxt\HD-Adb.exe";
 
+/// BlueStacks 可以裝在別的磁碟，所以先查安裝程式留下的位置，再用預設路徑。
+#[cfg(windows)]
+fn bluestacks_dirs() -> Vec<PathBuf> {
+    ["SOFTWARE\\BlueStacks_nxt", "SOFTWARE\\BlueStacks_nxt_cn"]
+        .iter()
+        .filter_map(|k| windows_registry::LOCAL_MACHINE.open(k).ok()?.get_string("InstallDir").ok())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// 建立 adb 指令。桌面 App 沒有主控台，不隱藏的話每次執行都會閃出黑色視窗。
+fn adb_command(adb: &Path) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(adb);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// 依序尋找：`AIFGO_ADB`、PATH、Android SDK、BlueStacks 內附版本。
 pub fn find_adb() -> Result<PathBuf, DeviceError> {
     if let Some(p) = std::env::var_os("AIFGO_ADB").map(PathBuf::from) {
@@ -30,6 +53,8 @@ pub fn find_adb() -> Result<PathBuf, DeviceError> {
         }
     }
     candidates.push(BLUESTACKS_MAC.into());
+    #[cfg(windows)]
+    candidates.extend(bluestacks_dirs().into_iter().map(|d| d.join("HD-Adb.exe")));
     candidates.push(BLUESTACKS_WIN.into());
     candidates.into_iter().find(|p| p.is_file()).ok_or(DeviceError::AdbNotFound)
 }
@@ -37,7 +62,7 @@ pub fn find_adb() -> Result<PathBuf, DeviceError> {
 /// 執行 adb 並回傳 (stdout, stderr, 是否成功)，逾時會終止程序。
 fn exec(adb: &Path, args: &[&str]) -> Result<(Vec<u8>, String, bool), DeviceError> {
     let label = args.join(" ");
-    let mut child = Command::new(adb)
+    let mut child = adb_command(adb)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -135,6 +160,18 @@ impl AdbDevice {
         Ok(Self { adb, serial: serial.to_string() })
     }
 
+    /// 除錯用：adb 與模擬器的版本、解析度。查不到的項目寫「未知」。
+    pub fn describe(&self) -> String {
+        let text = |r: Result<Vec<u8>, DeviceError>| {
+            let s = r.map(|b| String::from_utf8_lossy(&b).trim().replace(['\r', '\n'], " ")).unwrap_or_default();
+            if s.is_empty() { "未知".to_string() } else { s }
+        };
+        let version = text(exec(&self.adb, &["version"]).map(|r| r.0));
+        let android = text(self.run(&["shell", "getprop ro.build.version.release"]));
+        let size = text(self.run(&["shell", "wm size; wm density"]));
+        format!("裝置 {}\nadb：{}（{version}）\nAndroid {android}，{size}", self.serial, self.adb.display())
+    }
+
     fn run(&self, args: &[&str]) -> Result<Vec<u8>, DeviceError> {
         let mut full = vec!["-s", self.serial.as_str()];
         full.extend_from_slice(args);
@@ -215,8 +252,10 @@ fn parse_panel(text: &str) -> Option<TouchPanel> {
     None
 }
 
+/// 新版 Android 標示 `Viewport INTERNAL`；Android 9（Windows 版 BlueStacks）沒有標示，取主螢幕那一行。
 fn parse_rotation(text: &str) -> Option<u8> {
-    let l = text.lines().find(|l| l.contains("Viewport INTERNAL"))?;
+    let find = |tag: &str| text.lines().find(|l| l.contains(tag));
+    let l = find("Viewport INTERNAL").or_else(|| find("Viewport: displayId=0,"))?;
     l.split("orientation=").nth(1)?.chars().next()?.to_digit(10).map(|d| d as u8)
 }
 
@@ -287,9 +326,12 @@ impl AdbTouches {
             .ok_or_else(|| DeviceError::Command("這台裝置不允許讀取觸控，無法錄製示範".into()))?;
         let rotation = parse_rotation(&text(dev.run(&["shell", "dumpsys input | grep Viewport"])?))
             .ok_or_else(|| DeviceError::Command("無法判斷螢幕方向".into()))?;
-        let mut child = Command::new(&dev.adb)
-            // -tt 讓裝置端逐行輸出，不會累積在緩衝區
-            .args(["-s", &dev.serial, "shell", "-tt", &format!("getevent -t {}", panel.path)])
+        // -tt 讓裝置端逐行輸出，不會累積在緩衝區。Windows 版 BlueStacks 內附的舊版 adb 不認得，但它本來就是逐行輸出
+        let tty: &[&str] = if dev.run(&["shell", "-tt", "true"]).is_ok() { &["-tt"] } else { &[] };
+        let mut child = adb_command(&dev.adb)
+            .args(["-s", &dev.serial, "shell"])
+            .args(tty)
+            .arg(format!("getevent -t {}", panel.path))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -367,6 +409,10 @@ mod tests {
     #[test]
     fn reads_rotation() {
         assert_eq!(parse_rotation("  Viewport INTERNAL: displayId=0, port=0, orientation=1, logicalFrame=[0]"), Some(1));
+        // Android 9 的實機輸出
+        let pie = "      Viewport: displayId=0, orientation=3, logicalFrame=[0, 0, 1920, 1080]\n      Viewports:\n        ViewportInternal:\n          Viewport: displayId=0, orientation=3, uniqueId=''\n        ViewportVirtual:\n";
+        assert_eq!(parse_rotation(pie), Some(3));
+        assert_eq!(parse_rotation("  ViewportInternal:\n  Viewport: displayId=2, orientation=1"), None);
         assert_eq!(parse_rotation(""), None);
     }
 

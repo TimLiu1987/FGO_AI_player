@@ -195,6 +195,11 @@ pub enum StopReason {
 }
 
 impl StopReason {
+    /// 正常會遇到的結束方式，不是程式或辨識出錯。
+    pub fn expected(&self) -> bool {
+        matches!(self, Self::Cancelled | Self::RunLimit | Self::DryRun | Self::ApEmpty | Self::InventoryFull | Self::QuestClosed)
+    }
+
     pub fn message(&self) -> String {
         match self {
             Self::Cancelled => "已手動停止".into(),

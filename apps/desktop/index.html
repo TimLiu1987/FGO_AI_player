@@ -132,7 +132,7 @@
           </label>
           <input name="ai_custom" aria-label="自行輸入模型名稱" placeholder="輸入模型名稱後按 Enter" spellcheck="false" autocomplete="off" hidden />
           <p id="ai-status" class="note" role="status"></p>
-          <p class="note">選單只列出可以看圖的模型。自行輸入模型時，以及打法有注意事項、按「開始」時，會傳一張色塊圖測試能不能看圖。API key 存在系統鑰匙圈。按「用 AI 整理」時的操作步驟與說明，以及有注意事項時的戰鬥畫面、原定操作與注意事項，會傳給你選的 AI。</p>
+          <p class="note">選單只列出可以看圖的模型。自行輸入模型時，以及打法有注意事項、按「開始」時，會傳一張色塊圖測試能不能看圖。API key 存在系統的金鑰儲存區（macOS 鑰匙圈或 Windows 認證管理員）。按「用 AI 整理」時的操作步驟與說明，以及有注意事項時的戰鬥畫面、原定操作與注意事項，會傳給你選的 AI。</p>
         </div>
       </section>
 
@@ -147,6 +147,7 @@
       <div class="status">
         <strong id="screen">待命</strong>
         <span id="progress"></span>
+        <button type="button" id="export-logs" title="把最近的執行紀錄、遊戲截圖與打法壓縮成一個檔案，不會自動上傳">匯出錯誤紀錄</button>
       </div>
       <div class="preview"><img id="preview" alt="遊戲畫面" hidden /><p id="empty">檢查連線後會顯示遊戲畫面</p></div>
       <section id="review" class="box" hidden></section>

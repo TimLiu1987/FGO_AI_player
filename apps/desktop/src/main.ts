@@ -1,5 +1,21 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as call } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+
+/** 把介面遇到的錯誤寫進錯誤紀錄。 */
+function report(message: string) {
+  void call("report", { message }).catch(() => {});
+}
+/** 失敗時留下紀錄。不記參數，裡面可能有 API key。 */
+async function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  try {
+    return await call<T>(command, args);
+  } catch (e) {
+    report(`${command} 失敗：${e}`);
+    throw e;
+  }
+}
+window.addEventListener("error", (e) => report(`${e.message}（${e.filename}:${e.lineno}:${e.colno}）`));
+window.addEventListener("unhandledrejection", (e) => report(`未處理的錯誤：${e.reason?.stack ?? e.reason}`));
 
 type Server = "jp" | "tw";
 interface DeviceStatus {
@@ -11,7 +27,7 @@ interface DeviceStatus {
 }
 interface Stats { runs: number; max_runs: number; wave: number; turn: number; apples: string }
 /** `no_vision` 是出發前檢查確定模型不能看圖的原因。 */
-interface Finished { message: string; runs: number | null; profile: string | null; no_vision: string | null }
+interface Finished { message: string; runs: number | null; profile: string | null; no_vision: string | null; failed: boolean }
 interface Watch { wave: number; turn: number; when: "before_skills" | "before_attack"; instruction: string; said: number | null }
 interface Spoken { start: number; end: number; text: string; edited: boolean }
 interface Step {
@@ -411,7 +427,7 @@ $("save-key").addEventListener("click", async () => {
     // 等待時換過供應商，就不動新供應商的欄位
     if (read().ai_provider !== provider) return;
     key.value = "";
-    if (value) await loadModels("已存到系統鑰匙圈。");
+    if (value) await loadModels("已存到系統的金鑰儲存區。");
     else aiTask("已清除 API key");
   } catch (e) {
     aiTask("")(String(e), true);
@@ -957,7 +973,7 @@ form.addEventListener("change", async (e) => {
     }
   }
 });
-/** 最近一次開始時用的模型。 */
+/** 最近一次開始時用的模型；介面在執行中重新載入過就不知道了，key 是空的。 */
 let started = { model: "", key: "" };
 form.addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -989,6 +1005,10 @@ form.addEventListener("submit", async (e) => {
 });
 // 「開始」不是 submit 按鈕，所以在欄位按 Enter 不會送出表單
 startBtn.addEventListener("click", () => form.requestSubmit());
+// Windows 的 WebView 會把 F5 和 Ctrl+R 當成重新整理，執行紀錄會不見
+document.addEventListener("keydown", (e) => {
+  if (e.key === "F5" || (e.ctrlKey && !e.altKey && e.key.toLowerCase() === "r")) e.preventDefault();
+});
 document.addEventListener("keydown", (e) => {
   // WebKit 結束組字的那次 Enter，isComposing 可能是 false，但 keyCode 是 229
   if (e.key !== "Enter" || e.isComposing || e.keyCode === 229) return;
@@ -1005,6 +1025,18 @@ document.addEventListener("keydown", (e) => {
     active.blur();
   }
 });
+$("export-logs").addEventListener("click", async () => {
+  const b = $<HTMLButtonElement>("export-logs");
+  b.disabled = true;
+  try {
+    const path = await invoke<string>("export_logs");
+    addLog(`已匯出到 ${path}。裡面有遊戲截圖（看得到玩家名稱）、執行紀錄與打法，不含 API key。請把這個檔案傳給開發者`);
+  } catch (e) {
+    addLog(`匯出失敗：${e}`);
+  } finally {
+    b.disabled = false;
+  }
+});
 stopBtn.addEventListener("click", () => {
   stopBtn.disabled = true;
   void invoke("stop");
@@ -1016,13 +1048,16 @@ void listen<string>("frame", (e) => showFrame(e.payload));
 void listen<Stats>("stats", ({ payload: s }) => {
   progress.textContent = `${s.runs} / ${s.max_runs} 場` + (s.wave ? `，第 ${s.wave} 波第 ${s.turn} 回合` : "") + (s.apples ? `，已用 ${s.apples}` : "");
 });
-void listen<Finished>("finished", async ({ payload: f }) => {
+let finished = false;
+const listening = listen<Finished>("finished", async ({ payload: f }) => {
+  finished = true;
   setRunning(false);
   screen.textContent = "已停止";
   progress.textContent = "";
   // 刷關流程會自己記錄停止原因
   addLog(f.runs === null ? f.message : `共完成 ${f.runs} 場`);
-  if (f.no_vision !== null) {
+  if (f.failed) addLog("如果不確定原因，可以按右上角「匯出錯誤紀錄」，把檔案傳給開發者");
+  if (f.no_vision !== null && started.key) {
     const current = visionKey(enteredModel()) === started.key;
     rememberVision(started.key, false);
     showModels();
@@ -1044,4 +1079,15 @@ if (dropped) {
   setAiStatus(dropped, true);
 }
 void loadProfiles(saved.profile);
-void check();
+void resume();
+
+/** 刷關中重新載入介面時，恢復「執行中」，才按得到「停止」。 */
+async function resume() {
+  // 先等監聽完成，才不會漏掉剛好在這時結束的工作
+  await listening;
+  if (!(await invoke<boolean>("is_running"))) return void check();
+  if (finished) return;
+  setRunning(true);
+  screen.textContent = "等待畫面…";
+  addLog("介面重新載入了，先前的工作還在執行");
+}

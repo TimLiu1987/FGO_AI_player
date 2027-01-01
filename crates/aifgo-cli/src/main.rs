@@ -114,7 +114,7 @@ struct AppleArgs {
 
 #[derive(clap::Args)]
 struct AiArgs {
-    /// claude、gemini 或 local（OpenAI 相容端點）。API key 由環境變數 AIFGO_AI_KEY 或桌面 App 存的鑰匙圈提供
+    /// claude、gemini 或 local（OpenAI 相容端點）。API key 由環境變數 AIFGO_AI_KEY 或桌面 App 存的 key 提供
     #[arg(long, value_parser = parse_provider)]
     ai: Option<Provider>,
     #[arg(long, default_value = "")]

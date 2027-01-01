@@ -39,7 +39,7 @@ pub struct AiConfig {
     /// 只有 `Local` 使用，例如 `http://127.0.0.1:1234/v1`。
     #[serde(default)]
     pub base_url: String,
-    /// 不寫入設定檔；由系統鑰匙圈或環境變數提供。
+    /// 不寫入設定檔；由系統的金鑰儲存區或環境變數提供。
     #[serde(skip)]
     pub key: String,
 }

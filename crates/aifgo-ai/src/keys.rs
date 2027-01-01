@@ -1,4 +1,4 @@
-//! API key 存在系統鑰匙圈（macOS 鑰匙圈、Windows 認證管理員），不寫進設定檔。
+//! API key 存在系統的金鑰儲存區（macOS 鑰匙圈或 Windows 認證管理員），不寫進設定檔。
 
 use keyring::{Entry, Error};
 
@@ -10,7 +10,7 @@ fn entry(p: Provider) -> Result<Entry, String> {
         Provider::Gemini => "gemini",
         Provider::Local => "local",
     };
-    Entry::new("app.aifgo.ai", name).map_err(|e| format!("無法使用系統鑰匙圈：{e}"))
+    Entry::new("app.aifgo.ai", name).map_err(|e| format!("無法使用系統的金鑰儲存區：{e}"))
 }
 
 /// 沒有存過時回傳空字串。

@@ -8,6 +8,7 @@ pub mod cards;
 pub mod device;
 pub mod faces;
 pub mod geom;
+pub mod journal;
 pub mod learn;
 pub mod lesson;
 pub mod locations;
@@ -22,6 +23,7 @@ pub mod vision;
 
 pub use device::{Device, DeviceError, Touch, TouchSource};
 pub use ai::Ai;
+pub use journal::Journal;
 pub use lesson::{Lesson, Rules};
 pub use profile::Profile;
 pub use runner::{Clock, Event, FruitLimit, RunConfig, Runner, StopReason, SupportMode, SystemClock};
