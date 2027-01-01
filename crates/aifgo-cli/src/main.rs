@@ -250,7 +250,7 @@ fn main() -> Result<()> {
                 keep,
                 &cancel,
                 &mut |e| match e {
-                    Event::Log(m) => println!("{m}"),
+                    Event::Log(m) | Event::Warn(m) => println!("{m}"),
                     Event::Screen(s) => println!("畫面：{}", s.map_or("（未知）", |s| s.label())),
                     _ => {}
                 },
@@ -335,7 +335,7 @@ fn main() -> Result<()> {
                     profile,
                     cancel,
                     Box::new(move |e| match e {
-                        Event::Log(m) => println!("[{:>5.1}s] {m}", start.elapsed().as_secs_f32()),
+                        Event::Log(m) | Event::Warn(m) => println!("[{:>5.1}s] {m}", start.elapsed().as_secs_f32()),
                         Event::Screen(s) => {
                             println!("[{:>5.1}s] 畫面：{}", start.elapsed().as_secs_f32(), s.map_or("（未知）", |s| s.label()))
                         }

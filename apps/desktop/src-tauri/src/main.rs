@@ -162,11 +162,12 @@ fn event_sink(app: &AppHandle, log: &Journal) -> impl FnMut(Event) + Send + 'sta
     move |e: Event| {
         match &e {
             Event::Log(m) => log.write(m),
+            Event::Warn(m) => log.warn(m),
             Event::Screen(s) => log.write(format!("畫面：{}", s.map_or("認不出來", |s| s.label()))),
             Event::Stats(_) | Event::Frame(_) => {}
         }
         let _ = match e {
-            Event::Log(m) => ui.emit("log", m),
+            Event::Log(m) | Event::Warn(m) => ui.emit("log", m),
             Event::Screen(s) => ui.emit("screen", s.map(|s| s.label())),
             Event::Stats(s) => ui.emit("stats", s),
             Event::Frame(f) => {

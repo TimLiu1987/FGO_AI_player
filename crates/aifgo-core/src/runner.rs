@@ -248,6 +248,8 @@ pub struct Stats {
 
 pub enum Event {
     Log(String),
+    /// 顯示時和 `Log` 一樣，但可能是辨識或操作有問題，除錯紀錄會另外保留當下的畫面。
+    Warn(String),
     Screen(Option<Screen>),
     Stats(Stats),
     Frame(Arc<RgbImage>),
@@ -432,7 +434,7 @@ impl<'a> Runner<'a> {
                 self.sleep(ms(2000))?;
             }
             Screen::Retry => {
-                self.log("連線中斷，重試");
+                self.warn("連線中斷，重試");
                 self.tap(frame, found_at)?;
                 self.sleep(ms(2000))?;
             }
@@ -772,7 +774,7 @@ impl<'a> Runner<'a> {
     fn play_turn(&mut self, frame: &Frame) -> Res<()> {
         self.sleep(ms(500))?;
         if !self.stage.next_turn(frame, &self.tpl) {
-            self.log("讀不到波數，假設仍在同一波");
+            self.warn("讀不到波數，假設仍在同一波");
         }
         let (wave, turn) = self.stage.current().unwrap_or_default();
         self.log(format!("第 {} 波第 {} 回合", wave + 1, turn + 1));
@@ -902,7 +904,7 @@ impl<'a> Runner<'a> {
                         return Err(StopReason::OutOfSync("選了技能目標，但選目標視窗沒有關閉".into()));
                     }
                 }
-                None => self.log("沒有出現選目標的視窗，略過目標"),
+                None => self.warn("沒有出現選目標的視窗，略過目標"),
             },
             None if self.tpl.dialogs.is_some() => {
                 // 選目標視窗出現，或 Attack 因施放動畫消失。多等一下，避免視窗正在打開
@@ -1013,7 +1015,7 @@ impl<'a> Runner<'a> {
             if still < 2 || detect(&frame, &self.tpl).is_some() {
                 break;
             }
-            self.log("寶具無法使用，改用指令卡補足");
+            self.warn("寶具無法使用，改用指令卡補足");
             self.tap(&frame, loc::NP_WARNING_CLOSE)?;
             self.sleep(ms(300))?;
             self.tap_card(&frame, loc::card(c))?;
@@ -1035,12 +1037,12 @@ impl<'a> Runner<'a> {
             seen.merge(&Likeness::read(&next, np));
         }
         let mates = seen.mates().unwrap_or_default();
-        self.log(if mates.is_empty() {
-            format!("認不出和寶具 {} 同一位從者的卡，照一般方式選卡", np + 1)
+        if mates.is_empty() {
+            self.warn(format!("認不出和寶具 {} 同一位從者的卡，照一般方式選卡", np + 1));
         } else {
             let slots: Vec<_> = mates.iter().map(|i| (i + 1).to_string()).collect();
-            format!("和寶具 {} 同一位從者的卡：第 {} 張", np + 1, slots.join("、"))
-        });
+            self.log(format!("和寶具 {} 同一位從者的卡：第 {} 張", np + 1, slots.join("、")));
+        }
         Ok(mates)
     }
 
@@ -1057,7 +1059,7 @@ impl<'a> Runner<'a> {
             let frame = self.capture()?;
             let status = self.tpl.dialogs.as_ref().and_then(|d| d.servant_status(&frame));
             let Some(close) = status else { return Ok(frame) };
-            self.log("關閉角色狀態視窗");
+            self.warn("關閉角色狀態視窗");
             self.tap(&frame, close.region.center())?;
             self.sleep(ms(800))?;
         }
@@ -1102,7 +1104,7 @@ impl<'a> Runner<'a> {
                 }
             }
             if let Some(m) = frame.find(self.tpl.get(Tpl::Retry), loc::RETRY, MIN_SCORE) {
-                self.log("連線中斷，重試");
+                self.warn("連線中斷，重試");
                 self.tap(&frame, m.region.center())?;
                 self.sleep(ms(2000))?;
                 if self.clock.now() - start > timeout {
@@ -1163,6 +1165,10 @@ impl<'a> Runner<'a> {
 
     fn log(&mut self, msg: impl Into<String>) {
         (self.on_event)(Event::Log(msg.into()));
+    }
+
+    fn warn(&mut self, msg: impl Into<String>) {
+        (self.on_event)(Event::Warn(msg.into()));
     }
 
     fn eaten_text(&self) -> String {

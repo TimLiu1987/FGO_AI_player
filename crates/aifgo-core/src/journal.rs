@@ -23,9 +23,12 @@ const LOG: &str = "log.txt";
 const OK_MARK: &str = "ok";
 /// 保留最近幾項工作。
 const KEEP_JOBS: usize = 20;
-/// 每項工作保留最近幾張畫面，以及最近幾次點擊時的畫面。
-const KEEP_RECENT: usize = 10;
-const KEEP_TAPS: usize = 20;
+/// 每項工作保留最近幾張畫面、最近幾次點擊與最近幾次警告當下的畫面。分開計算，不會互相擠掉。
+const KEEP_RECENT: usize = 8;
+const KEEP_TAPS: usize = 12;
+const KEEP_WARNINGS: usize = 6;
+/// 實測 60 張戰鬥截圖，降到 40 時辨識結果都相同，分數最多低 0.005，大小約為 75 的六成。
+const QUALITY: u8 = 40;
 /// 除了最近一項工作，匯出時再附上幾項出錯的工作。
 const EXPORT_FAILED: usize = 2;
 const APP_LOG_MAX: u64 = 1 << 20;
@@ -75,8 +78,22 @@ struct Inner {
     /// 最近兩張畫面（檔名用的時間、JPEG）；較新的在後。
     shots: VecDeque<(String, Vec<u8>)>,
     last: Option<RgbImage>,
-    recent: VecDeque<PathBuf>,
-    taps: VecDeque<PathBuf>,
+    /// 各種要保留的畫面時間。同一張畫面只存一個檔案，都不需要時才刪除。
+    kept: [VecDeque<String>; 3],
+}
+
+/// 保留畫面的原因，也是 `Inner::kept` 的索引。
+#[derive(Clone, Copy)]
+enum Why {
+    Recent,
+    Tap,
+    Warning,
+}
+
+impl Why {
+    fn max(self) -> usize {
+        [KEEP_RECENT, KEEP_TAPS, KEEP_WARNINGS][self as usize]
+    }
 }
 
 impl Inner {
@@ -85,6 +102,31 @@ impl Inner {
         // 一行一筆，換行的內容縮排
         let text = redact(text, self.home.as_deref()).replace('\n', "\n    ");
         let _ = writeln!(self.file, "{now} {text}");
+    }
+
+    /// 保留一張截圖，回傳它的時間。`before` 是那之後又截了幾張圖。
+    fn keep(&mut self, why: Why, before: usize) -> Option<String> {
+        let (at, jpg) = &self.shots[self.shots.len().checked_sub(before + 1)?];
+        let (at, file) = (at.clone(), |at: &str| self.dir.join(format!("{at}.jpg")));
+        if !self.kept.iter().any(|k| k.contains(&at)) {
+            fs::write(file(&at), jpg).ok()?;
+        }
+        let list = &mut self.kept[why as usize];
+        // 同一張畫面連續點擊（例如選三張卡）只算一次
+        if !list.contains(&at) {
+            list.push_back(at.clone());
+        }
+        let old = if list.len() > why.max() { list.pop_front() } else { None };
+        if let Some(old) = old.filter(|o| !self.kept.iter().any(|k| k.contains(o))) {
+            let _ = fs::remove_file(file(&old));
+        }
+        Some(at)
+    }
+
+    /// 寫一筆紀錄，並註明當下的截圖。
+    fn write_with_shot(&mut self, text: &str, why: Why, before: usize) {
+        let shot = self.keep(why, before).map(|at| format!("（截圖 {at}）")).unwrap_or_default();
+        self.write(&format!("{text}{shot}"));
     }
 }
 
@@ -102,8 +144,7 @@ impl Journal {
             home: home(),
             shots: VecDeque::new(),
             last: None,
-            recent: VecDeque::new(),
-            taps: VecDeque::new(),
+            kept: Default::default(),
         })))))
     }
 
@@ -136,6 +177,11 @@ impl Journal {
         self.with(|i| i.write(text.as_ref()));
     }
 
+    /// 沒有停止，但可能有問題的情況。另外保留當下的畫面，不會被後面的畫面擠掉。
+    pub fn warn(&self, text: impl AsRef<str>) {
+        self.with(|i| i.write_with_shot(&format!("警告：{}", text.as_ref()), Why::Warning, 0));
+    }
+
     /// 給 panic hook 用：正在寫入時發生 panic 也不會卡死。
     pub fn try_write(&self, text: &str) {
         let Some(m) = &self.0 else { return };
@@ -155,31 +201,19 @@ impl Journal {
 
     fn shot(&self, img: &RgbImage) {
         self.with(|i| {
-            let Some(jpg) = jpeg(&imageops::thumbnail(img, 1280, 720), 75) else { return };
-            let at = Local::now().format("%H%M%S%.3f").to_string();
-            let path = i.dir.join(format!("{at}.jpg"));
-            if fs::write(&path, &jpg).is_ok() {
-                keep(&mut i.recent, path, KEEP_RECENT);
-            }
-            i.shots.push_back((at, jpg));
+            let Some(jpg) = jpeg(&imageops::thumbnail(img, 1280, 720), QUALITY) else { return };
+            i.shots.push_back((Local::now().format("%H%M%S%.3f").to_string(), jpg));
             if i.shots.len() > 2 {
                 i.shots.pop_front();
             }
+            i.keep(Why::Recent, 0);
             i.last = Some(img.clone());
         });
     }
 
-    /// 保留點擊當下的畫面。`before` 是點擊後又截了幾張圖。
-    fn tapped(&self, before: usize) {
-        self.with(|i| {
-            let Some(n) = i.shots.len().checked_sub(before + 1) else { return };
-            let (at, jpg) = &i.shots[n];
-            let path = i.dir.join(format!("{at}-tap.jpg"));
-            // 同一張畫面連續點擊（例如選三張卡）只存一次
-            if i.taps.back() != Some(&path) && fs::write(&path, jpg).is_ok() {
-                keep(&mut i.taps, path, KEEP_TAPS);
-            }
-        });
+    /// 記下一次操作，並保留當下的畫面。
+    fn tapped(&self, text: &str, before: usize) {
+        self.with(|i| i.write_with_shot(text, Why::Tap, before));
     }
 
     /// 工作結束。出錯時多記一份最後畫面的辨識分數，方便判斷是不是認錯畫面。
@@ -189,7 +223,7 @@ impl Journal {
                 let _ = fs::write(i.dir.join(OK_MARK), "");
             }
             let Some(last) = i.last.take() else { return };
-            if let Some(jpg) = jpeg(&last, 92) {
+            if let Some(jpg) = jpeg(&last, 85) {
                 let _ = fs::write(i.dir.join("last.jpg"), jpg);
             }
             if ok {
@@ -212,13 +246,6 @@ fn jpeg(img: &RgbImage, quality: u8) -> Option<Vec<u8>> {
     let mut b = Vec::new();
     JpegEncoder::new_with_quality(&mut b, quality).encode_image(img).ok()?;
     Some(b)
-}
-
-fn keep(files: &mut VecDeque<PathBuf>, path: PathBuf, max: usize) {
-    files.push_back(path);
-    if files.len() > max {
-        let _ = files.pop_front().map(fs::remove_file);
-    }
 }
 
 /// 工作的資料夾，新的在前。只認得自己建立的名稱，不會動到其他資料夾。
@@ -320,15 +347,13 @@ impl<D: Device> Device for Logged<D> {
     }
 
     fn tap(&mut self, x: u32, y: u32) -> Result<(), DeviceError> {
-        self.log.write(format!("點擊 {x},{y}"));
-        self.log.tapped(0);
+        self.log.tapped(&format!("點擊 {x},{y}"), 0);
         let r = self.dev.tap(x, y);
         self.note("點擊", r)
     }
 
     fn swipe(&mut self, from: (u32, u32), to: (u32, u32), ms: u32) -> Result<(), DeviceError> {
-        self.log.write(format!("滑動 {from:?} → {to:?}，{ms} ms"));
-        self.log.tapped(0);
+        self.log.tapped(&format!("滑動 {from:?} → {to:?}，{ms} ms"), 0);
         let r = self.dev.swipe(from, to, ms);
         self.note("滑動", r)
     }
@@ -363,11 +388,8 @@ impl<T: TouchSource> TouchSource for Logged<T> {
         let r = self.dev.poll();
         let touches = self.note("讀取觸控", r)?;
         for t in &touches {
-            self.log.write(format!("你的點擊 {},{} → {},{}，按住 {} ms", t.from.x, t.from.y, t.to.x, t.to.y, t.held.as_millis()));
-        }
-        if !touches.is_empty() {
             // 讀取觸控前剛截過圖，點擊當下看到的是再前一張
-            self.log.tapped(1);
+            self.log.tapped(&format!("你的點擊 {},{} → {},{}，按住 {} ms", t.from.x, t.from.y, t.to.x, t.to.y, t.held.as_millis()), 1);
         }
         Ok(touches)
     }
@@ -424,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_taps_errors_and_only_the_latest_frames() {
+    fn keeps_taps_warnings_errors_and_only_the_latest_frames() {
         let t = Temp::new("frames");
         let log = Journal::job(&t.0, "run");
         let mut dev = Logged::new(Fake { fail: false }, log.clone());
@@ -434,6 +456,11 @@ mod tests {
                 dev.tap(11, 22).unwrap();
                 dev.tap(33, 44).unwrap();
             }
+            if i == 1 {
+                log.warn("認不出卡片");
+            }
+            // 檔名到毫秒
+            std::thread::sleep(Duration::from_millis(2));
         }
         dev.dev.fail = true;
         assert!(dev.screenshot().is_err());
@@ -442,12 +469,37 @@ mod tests {
 
         let dir = jobs(&t.0).remove(0);
         let text = fs::read_to_string(dir.join(LOG)).unwrap();
-        for want in ["點擊 11,22", "點擊 33,44", "錯誤：截圖：adb 指令逾時", "截圖 13 張", "最後畫面的辨識分數"] {
+        for want in ["點擊 11,22（截圖 ", "點擊 33,44（截圖 ", "警告：認不出卡片（截圖 ", "錯誤：截圖：adb 指令逾時", "截圖 11 張", "最後畫面的辨識分數"] {
             assert!(text.contains(want), "{want}\n{text}");
         }
-        // 點擊當下的畫面不會隨舊畫面刪掉；同一張畫面只存一次
-        assert_eq!((count(&dir, "-tap.jpg"), count(&dir, ".jpg")), (1, KEEP_RECENT + 1 + 1));
+        // 點擊和警告當下的畫面不會隨舊畫面刪掉；同一張畫面只存一次。另外還有 last.jpg
+        assert_eq!(count(&dir, ".jpg"), KEEP_RECENT + 1 + 1 + 1);
+        // 紀錄裡註明的截圖都找得到
+        for at in text.split("（截圖 ").skip(1).map(|t| t.split('）').next().unwrap()) {
+            assert!(dir.join(format!("{at}.jpg")).is_file(), "{at}");
+        }
         assert!(!dir.join(OK_MARK).exists());
+    }
+
+    #[test]
+    fn many_taps_do_not_push_out_warnings() {
+        let t = Temp::new("rings");
+        let log = Journal::job(&t.0, "run");
+        let mut dev = Logged::new(Fake { fail: false }, log.clone());
+        for i in 0..40 {
+            dev.screenshot().unwrap();
+            if i == 0 {
+                log.warn("早期的警告");
+            }
+            dev.tap(1, 1).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let dir = jobs(&t.0).remove(0);
+        // 最近的畫面同時也是點擊的畫面，不重複存
+        assert_eq!(count(&dir, ".jpg"), KEEP_TAPS + 1);
+        let text = fs::read_to_string(dir.join(LOG)).unwrap();
+        let at = text.split("早期的警告（截圖 ").nth(1).unwrap().split('）').next().unwrap();
+        assert!(dir.join(format!("{at}.jpg")).is_file());
     }
 
     #[test]

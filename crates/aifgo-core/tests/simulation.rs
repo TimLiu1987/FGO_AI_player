@@ -565,7 +565,7 @@ fn play_with_ai(
         profile,
         Arc::new(AtomicBool::new(false)),
         Box::new(move |e| {
-            if let Event::Log(m) = e {
+            if let Event::Log(m) | Event::Warn(m) = e {
                 sink.lock().unwrap().push(m);
             }
         }),
@@ -1035,7 +1035,7 @@ fn demonstrate(plan: Vec<(S, Point)>, setup: impl FnOnce(&mut Game)) -> Result<r
     };
     let mut player = Player { dev: dev.clone(), plan: plan.into(), ready_at: Duration::from_millis(600), seen: S::Unknown };
     record(&mut SlowDevice(dev), &mut player, &clock, Server::Jp, None, &AtomicBool::new(false), &mut |e| {
-        if let Event::Log(e) = e {
+        if let Event::Log(e) | Event::Warn(e) = e {
             println!("{e}");
         }
     })
