@@ -303,9 +303,6 @@ impl<'a> Runner<'a> {
             return Err(StopReason::Config("這份設定沒有錄到助戰，請改選其他助戰方式".into()));
         }
         let tpl = Templates::load(cfg.server);
-        if tpl.recovery.is_none() && Fruit::ALL.iter().any(|&f| cfg.fruit_limit(f) != FruitLimit::Count(0)) {
-            return Err(StopReason::Config("自動使用果實目前只支援日版，請取消勾選".into()));
-        }
         let script = Script::parse(&cfg.script).map_err(|e| StopReason::Config(e.to_string()))?;
         let colors = cards::parse_colors(&cfg.color_order).map_err(StopReason::Config)?;
         Ok(Self {
@@ -522,8 +519,9 @@ impl<'a> Runner<'a> {
             if let Some(cancel) = r.and_then(|r| r.cancel_button(&frame)) {
                 self.tap(&frame, cancel)?;
             }
+            let known = self.tpl.recovery.as_ref().map_or(0, |r| r.digits().len());
             return Err(StopReason::OutOfSync(format!(
-                "讀不出要使用幾顆{name}（只認得 1–9 顆），沒有按下決定"
+                "讀不出要使用幾顆{name}（只認得 1–{known} 顆），沒有按下決定"
             )));
         };
         if let Some(left) = left.filter(|&left| count > left) {

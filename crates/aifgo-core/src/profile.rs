@@ -11,16 +11,18 @@ use crate::lesson::{Lesson, Rules, Spoken, TurnCards, Watch};
 use crate::locations as loc;
 use crate::script::Script;
 use crate::templates::{Server, Templates, Tpl};
-use crate::vision::{match_best, Frame, Match};
+use crate::vision::{match_best, worst_part, Frame, Match};
 
 const TITLE_MIN: f32 = 0.87;
+/// 關卡名稱最不像的一段至少要多像，用來分辨只差一個字的關卡。
+/// 實測（含合成的半像素位移）：同一關最低 0.88，只差一個字最高 0.76（台版的極級與初級）。
+const TITLE_PART_MIN: f32 = 0.82;
 const FACE_MIN: f32 = 0.8;
 /// 同一位從者在隊伍畫面的頭像，是助戰列表的幾倍大（實機量測）。
 const PARTY_SCALE: f32 = 1.31;
-/// 助戰格的分數至少要多高；和最高分差距小於 LEAD 的格子都可能是助戰。
-/// 實測：正確的一格 0.98，其他格最高 0.40。
+/// 隊伍格子的分數至少要這麼高，才可能是助戰。
+/// 實測：正確的一格日版 0.98、台版 0.95；其他格日版最高 0.40、台版最高 0.72。
 const SUPPORT_SLOT_MIN: f32 = 0.8;
-const SUPPORT_SLOT_LEAD: f32 = 0.25;
 /// 助戰與隊伍成員允許的位移（腳本座標）。
 const SLACK: i32 = 12;
 
@@ -222,7 +224,11 @@ impl Profile {
     pub fn find_quest(&self, frame: &Frame) -> Option<Match> {
         let r = loc::QUEST_LIST;
         let area = crate::geom::Region { x: 1560 - SLACK, w: 640 + SLACK * 2, ..r };
-        frame.find(&self.quest.as_ref()?.0, area, TITLE_MIN)
+        let title = &self.quest.as_ref()?.0;
+        // 只差一個字的關卡整體分數可能更高，所以每一列都要逐段比對
+        let part = |m: &Match| worst_part(title, &frame.crop(m.region));
+        let rows = frame.find_rows(title, area, TITLE_MIN).into_iter().map(|m| (part(&m), m));
+        rows.filter(|r| r.0 >= TITLE_PART_MIN).max_by(|a, b| a.0.total_cmp(&b.0)).map(|r| r.1)
     }
 
     /// 示範的隊伍中，每一格像助戰的程度。
@@ -239,11 +245,8 @@ impl Profile {
     /// 示範的隊伍中可能是助戰的格子。自己也帶同一位從者時會有多格；完全認不出來時是全部。
     pub fn support_slots(&self) -> Vec<usize> {
         let scores = self.support_slot_scores();
-        let best = scores.iter().copied().fold(0.0, f32::max);
-        if best < SUPPORT_SLOT_MIN {
-            return (0..self.party.len()).collect();
-        }
-        (0..scores.len()).filter(|&i| best - scores[i] < SUPPORT_SLOT_LEAD).collect()
+        let slots: Vec<usize> = (0..scores.len()).filter(|&i| scores[i] >= SUPPORT_SLOT_MIN).collect();
+        if slots.is_empty() { (0..self.party.len()).collect() } else { slots }
     }
 
     /// 隊伍中和示範不同、必須停下的位置（從 0 起算）；空的代表可以出發。

@@ -262,6 +262,45 @@ impl<'a> Matcher<'a> {
     }
 }
 
+/// 比對一小段文字的寬度與間隔（影像座標）。一個字約 18 px。
+const PART_W: u32 = 16;
+const PART_STEP: usize = 4;
+/// 變化遠小於整行文字的段落視為底色；數值是相對於整行變異數的比例。
+const PART_FLAT: f64 = 0.1;
+
+/// 兩行同尺寸的文字逐段比對，回傳最不像的一段有多像（1 是相同）。
+///
+/// 和 [`Frame::find_text`] 不同，文字以外可以有空白：兩邊都是底色算相同，只有一邊有字算不同。
+pub fn worst_part(a: &GrayImage, b: &GrayImage) -> f32 {
+    let (w, h) = a.dimensions();
+    if (w, h) != b.dimensions() || w < PART_W {
+        return 0.0;
+    }
+    // 從 x 起寬 w 的變異數與共變異數
+    let stats = |x: u32, w: u32| {
+        let (mut sa, mut sb, mut aa, mut bb, mut ab) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for (x, y) in (0..h).flat_map(|y| (x..x + w).map(move |x| (x, y))) {
+            let (p, q) = (a.get_pixel(x, y).0[0] as f64, b.get_pixel(x, y).0[0] as f64);
+            (sa, sb, aa, bb, ab) = (sa + p, sb + q, aa + p * p, bb + q * q, ab + p * q);
+        }
+        let n = (w * h) as f64;
+        (aa / n - (sa / n).powi(2), bb / n - (sb / n).powi(2), ab / n - sa * sb / n / n)
+    };
+    let (va, vb, _) = stats(0, w);
+    if va < 1.0 || vb < 1.0 {
+        return 0.0;
+    }
+    // 先把 b 的對比調成和 a 相同
+    let (gain, flat) = ((va / vb).sqrt(), va * PART_FLAT);
+    (0..=w - PART_W)
+        .step_by(PART_STEP)
+        .map(|x| {
+            let (pa, pb, ab) = stats(x, PART_W);
+            ((2.0 * ab * gain + flat) / (pa + pb * gain * gain + flat)) as f32
+        })
+        .fold(1.0, f32::min)
+}
+
 /// 二值化，用來去掉戰鬥場景背景只留下白色數字。
 pub fn threshold(img: &GrayImage, level: u8) -> GrayImage {
     GrayImage::from_fn(img.width(), img.height(), |x, y| {

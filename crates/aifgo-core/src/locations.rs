@@ -60,18 +60,18 @@ pub const RECOVERY_TITLE: Region = rg(900, 68, 760, 124);
 /// 名稱的中心在這個高度內，整列才會完整露出。
 pub const RECOVERY_VISIBLE: std::ops::Range<i32> = 266..950;
 pub const RECOVERY_SWIPE: (Point, Point) = (pt(1200, 880), pt(1200, 480));
-/// 有數量滑桿的確認視窗：標題、果實名稱、「の果実の消費数：」與兩個按鈕。
+/// 有數量滑桿的確認視窗：標題、果實名稱、「の果実の消費数：」與兩個按鈕。台版的位置相同。
 pub const FRUIT_TITLE: Region = rg(952, 100, 656, 80);
 pub const FRUIT_NAME: Region = rg(880, 220, 400, 110);
 pub const FRUIT_COUNT: Region = rg(1040, 690, 500, 96);
 pub const FRUIT_OK: Region = rg(1420, 1100, 520, 140);
 pub const FRUIT_CANCEL: Region = rg(660, 1100, 440, 140);
-/// 由「消費数：」的位置推算一位數與後面的「個」。兩位數的間隔不同，不會符合。
+/// 由「消費数：」的右端推算一位數與後面的「個」。兩位數的間隔不同，不會符合。
 pub fn fruit_digit(label: Region) -> Region {
-    rg(label.x + 442, label.y + 2, 40, 56).pad(4)
+    rg(label.x + label.w + 4, label.y + 2, 40, 56).pad(4)
 }
 pub fn fruit_unit(label: Region) -> Region {
-    rg(label.x + 482, label.y, 56, 60).pad(4)
+    rg(label.x + label.w + 44, label.y, 56, 60).pad(4)
 }
 pub const INVENTORY_FULL: Region = rg(1000, 860, 560, 190);
 pub const OUT_OF_PODS: Region = rg(1168, 1088, 219, 72);

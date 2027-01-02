@@ -1,4 +1,4 @@
-//! 內建辨識圖。先找伺服器專用版本，再用共用版本。圖檔來自 FGA（MIT）。
+//! 內建辨識圖。先找伺服器專用版本，再用共用版本。圖檔來自 FGA（MIT），部分截自實機。
 
 use std::collections::HashMap;
 
@@ -130,11 +130,11 @@ fn optional(server: Server, name: &str) -> Option<GrayImage> {
     Some(image::load_from_memory(file.contents()).expect("內建樣板損毀").to_luma8())
 }
 
-/// 戰鬥中會蓋在指令畫面上的視窗，截自日版實機。
+/// 戰鬥中會蓋在指令畫面上的視窗，截自各伺服器的實機。
 pub struct BattleDialogs {
-    /// 「対象を選択してください」。
+    /// 「対象を選択してください」；台版為「請選擇對象」。
     target: GrayImage,
-    /// 「ステータス」與「状態変化」。
+    /// 「ステータス」與「状態変化」；台版為「狀態數值」與「狀態變化」。
     tabs: [GrayImage; 2],
     close: GrayImage,
 }
@@ -158,7 +158,7 @@ impl BattleDialogs {
     pub fn servant_status(&self, f: &Frame) -> Option<Match> {
         let close = f.find(&self.close, loc::STATUS_CLOSE, MIN_SCORE)?;
         let shown = |tab: &GrayImage, area| {
-            // 切換分頁後，文字與底色的明暗會對調
+            // 切換分頁後，文字與底色的明暗會對調。台版只拍到選取「狀態數值」的畫面，另一種未實測
             let mut swapped = tab.clone();
             image::imageops::invert(&mut swapped);
             [tab, &swapped].iter().any(|t| f.find(t, area, MIN_SCORE).is_some())
@@ -172,14 +172,14 @@ impl BattleDialogs {
     }
 }
 
-/// 使用金蘋果需要的辨識圖，截自日版實機。
+/// 使用金蘋果需要的辨識圖，截自各伺服器的實機。
 #[derive(Clone)]
 pub struct GoldApple {
-    /// 清單中的「黄金の果実」。
+    /// 清單中的「黄金の果実」；台版為「黃金果實」。
     name: GrayImage,
-    /// 確認視窗的「黄金の果実を1個」。
+    /// 確認視窗的「黄金の果実を1個」；台版為「消耗1個黃金果」，最後一個字超出搜尋範圍。
     confirm: GrayImage,
-    /// 確認視窗的「決定」。
+    /// 確認視窗的「決定」；台版為「確定」。
     ok: GrayImage,
 }
 
@@ -235,9 +235,9 @@ impl Fruit {
     }
 }
 
-/// AP 回復清單與確認視窗的辨識圖，截自日版實機。
+/// AP 回復清單與確認視窗的辨識圖，截自各伺服器的實機。
 pub struct Recovery {
-    /// 清單的標題「AP回復」與下一行說明。
+    /// 清單的標題「AP回復」與下一行說明。台版只取說明「消耗道具恢復AP」，因為標題在確認視窗後面仍看得到。
     title: GrayImage,
     /// 名稱，順序同 [`Fruit::ALL`]。
     names: [GrayImage; 4],
@@ -249,6 +249,9 @@ pub struct Recovery {
     unit: GrayImage,
     cancel: GrayImage,
     /// 1–9，截自「消費数：N個」。
+    ///
+    /// 台版的字型和日版不同，不能共用。台版的 7 和 8 沒有拍到這一行，改用同一個視窗「恢復後AP」的數字
+    /// （1–6 用同樣的做法，和這一行相符 0.98 以上），未經實機驗證；9 沒有素材，遇到時讀不出來，會停止。
     digits: Vec<(u32, GrayImage)>,
 }
 
@@ -265,7 +268,7 @@ impl Recovery {
             label: get("fruit_count_label")?,
             unit: get("fruit_count_unit")?,
             cancel: get("fruit_cancel")?,
-            digits: (1..=9).map(digit).collect::<Option<_>>()?,
+            digits: (1..=9).filter_map(digit).collect(),
         })
     }
 
@@ -292,7 +295,7 @@ impl Recovery {
         self.count_dialog(f).is_some() && f.find_text(self.name(fruit), loc::FRUIT_NAME, APPLE_MIN).is_some()
     }
 
-    /// 「消費数：N個」的 N。只認得一位數；兩位數會重新置中，「個」不在預期的位置，所以是 `None`。
+    /// 「消費数：N個」的 N。只認得有素材的一位數；兩位數會重新置中，「個」不在預期的位置，所以是 `None`。
     pub fn count(&self, f: &Frame) -> Option<u32> {
         let label = f.find_text(&self.label, loc::FRUIT_COUNT, APPLE_MIN)?.region;
         f.find(&self.unit, loc::fruit_unit(label), APPLE_MIN)?;
@@ -326,6 +329,7 @@ impl Recovery {
     }
 
     /// 清單標題、數量視窗標題、「の果実の消費数：」、「個」、「キャンセル」、「決定」。
+    /// 台版依序為「消耗道具恢復AP」、「消耗果實恢復AP」、「果實的消耗數：」、「個」、「取消」、「確定」。
     pub fn images(&self) -> [&GrayImage; 6] {
         [&self.title, &self.count_title, &self.label, &self.unit, &self.cancel, &self.gold.ok]
     }

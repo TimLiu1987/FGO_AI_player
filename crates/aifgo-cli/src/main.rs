@@ -98,7 +98,7 @@ enum Cmd {
 // 用一般註解，否則 clap 會拿它蓋掉 run 的說明
 #[derive(clap::Args)]
 struct AppleArgs {
-    /// 體力不足時最多使用幾顆銅蘋果（赤銅，+10）：0–99，或 unlimited（不限）。回復量少的先用，目前只支援日版；預設都不使用
+    /// 體力不足時最多使用幾顆銅蘋果（赤銅，+10）：0–99，或 unlimited（不限）。回復量少的先用；預設都不使用
     #[arg(long, default_value = "0", value_parser = parse_limit)]
     copper_apples: FruitLimit,
     /// 最多使用幾顆藍蘋果（青銅，+40），或 unlimited

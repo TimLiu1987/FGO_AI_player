@@ -25,6 +25,8 @@ impl Clock for FakeClock {
     }
 }
 
+const SERVERS: [Server; 2] = [Server::Jp, Server::Tw];
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum S {
     Menu,
@@ -48,6 +50,8 @@ enum S {
     FruitList,
     /// 有數量滑桿的確認視窗。
     FruitCount,
+    /// 「AP已滿，無法使用…果實」，只有關閉鈕。
+    ApFull,
     Withdraw,
     Unknown,
 }
@@ -97,6 +101,8 @@ struct Game {
     cancel_stuck: bool,
     /// 金蘋果也出現有數量的視窗。
     gold_count: bool,
+    /// 點了果實卻說 AP 已滿。
+    ap_full: bool,
     drags: Vec<(Point, Point)>,
     ate: Vec<(Fruit, u32)>,
     /// 需要選目標的技能。
@@ -142,6 +148,7 @@ impl Default for Game {
             dim_ok: false,
             cancel_stuck: false,
             gold_count: false,
+            ap_full: false,
             drags: vec![],
             ate: vec![],
             targeted: vec![1],
@@ -214,7 +221,7 @@ fn inside(p: Point, r: Region) -> bool {
     p.x >= r.x && p.x < r.x + r.w && p.y >= r.y && p.y < r.y + r.h
 }
 
-/// 每張畫面共用的雜訊背景與日版樣板，不必每次重做。
+/// 每張畫面共用的雜訊背景，不必每次重做。
 static NOISE: LazyLock<RgbImage> = LazyLock::new(|| {
     let mut seed = 7u32;
     RgbImage::from_fn(1280, 720, |_, _| {
@@ -222,8 +229,11 @@ static NOISE: LazyLock<RgbImage> = LazyLock::new(|| {
         Rgb([60 + (seed >> 26) as u8; 3])
     })
 });
-static JP: LazyLock<Templates> = LazyLock::new(|| Templates::load(Server::Jp));
-static APPLE: LazyLock<GoldApple> = LazyLock::new(|| GoldApple::load(Server::Jp).unwrap());
+/// 金蘋果的辨識圖，順序是日版、台版。
+static APPLES: LazyLock<[GoldApple; 2]> = LazyLock::new(|| SERVERS.map(|s| GoldApple::load(s).unwrap()));
+/// 數字 9 只有日版的素材。
+static JP_NINE: LazyLock<image::GrayImage> =
+    LazyLock::new(|| Templates::load(Server::Jp).recovery.unwrap().digits()[8].1.clone());
 
 impl FakeDevice {
     fn advance(&self, g: &mut Game) {
@@ -256,6 +266,7 @@ impl Device for FakeDevice {
             g.battle_shots += 1;
         }
         let mut img = NOISE.clone();
+        let apple = &APPLES[(g.package != Server::Jp.packages()[0]) as usize];
         match g.state {
             S::Menu => {
                 self.paste(&mut img, Tpl::Menu, loc::MENU);
@@ -280,7 +291,7 @@ impl Device for FakeDevice {
                 }
             }
             S::Status => {
-                let [_, tab, effects, close] = JP.dialogs.as_ref().unwrap().images();
+                let [_, tab, effects, close] = self.tpl.dialogs.as_ref().unwrap().images();
                 paste_at(&mut img, tab, (496, 112), 1.0);
                 paste_at(&mut img, effects, (1024, 112), 1.0);
                 paste_at(&mut img, close, (2140, 90), 1.0);
@@ -298,7 +309,7 @@ impl Device for FakeDevice {
                     }
                 }
                 if g.state == S::Target {
-                    paste_at(&mut img, JP.dialogs.as_ref().unwrap().images()[0], (968, 356), 1.0);
+                    paste_at(&mut img, self.tpl.dialogs.as_ref().unwrap().images()[0], (968, 356), 1.0);
                 }
             }
             S::Cards => {
@@ -319,13 +330,13 @@ impl Device for FakeDevice {
             S::Stamina => {
                 self.paste(&mut img, Tpl::Stamina, loc::STAMINA);
                 let light = if g.apples > 0 { 1.0 } else { 0.45 };
-                paste_at(&mut img, APPLE.images()[0], (912, g.apple_y), light);
+                paste_at(&mut img, apple.images()[0], (912, g.apple_y), light);
             }
             S::AppleConfirm => {
                 // 背後的關卡列表仍然露出 MENU
                 self.paste(&mut img, Tpl::Menu, loc::MENU);
                 self.paste(&mut img, Tpl::Confirm, loc::CONFIRM);
-                let [_, text, ok] = APPLE.images();
+                let [_, text, ok] = apple.images();
                 if !g.odd_confirm {
                     paste_at(&mut img, text, (836, 396), 1.0);
                 }
@@ -361,15 +372,22 @@ impl Device for FakeDevice {
                 let digits = g.needs[g.asking as usize].to_string();
                 // 每多一位數，整行往兩邊各移半個字
                 let wide = 20 * (digits.len() as i32 - 1);
+                let end = 1066 + label.width() as i32 * 2;
                 paste_at(&mut img, label, (1066 - wide, 708), 1.0);
                 for (i, d) in digits.bytes().enumerate() {
-                    let at = (1508 - wide + 40 * i as i32, 710);
-                    let (_, t) = r.digits().iter().find(|t| t.0 == (d - b'0') as u32).unwrap();
+                    let at = (end + 4 - wide + 40 * i as i32, 710);
+                    // 0 沒有素材，不會用到
+                    let t = r.digits().iter().find(|t| t.0 == (d - b'0') as u32).map_or(&*JP_NINE, |t| &t.1);
                     paste_at(&mut img, t, at, 1.0);
                 }
-                paste_at(&mut img, unit, (1548 + wide, 708), 1.0);
+                paste_at(&mut img, unit, (end + 44 + wide, 708), 1.0);
                 paste_at(&mut img, cancel, (688, 1128), 1.0);
                 paste_at(&mut img, ok, (1590, 1118), if g.dim_ok { 0.45 } else { 1.0 });
+            }
+            S::ApFull => {
+                self.paste(&mut img, Tpl::Menu, loc::MENU);
+                self.paste(&mut img, Tpl::Confirm, loc::CONFIRM);
+                self.paste(&mut img, Tpl::Close, loc::OUT_OF_PODS);
             }
             S::Withdraw => self.paste(&mut img, Tpl::Withdraw, loc::WITHDRAW),
             S::Party => {
@@ -419,7 +437,8 @@ impl Device for FakeDevice {
                     g.asking = f;
                     g.state = S::Animation;
                     let simple = f == Fruit::Gold && !g.gold_count;
-                    g.next = Some((after(600), if simple { S::AppleConfirm } else { S::FruitCount }));
+                    let to = if simple { S::AppleConfirm } else { S::FruitCount };
+                    g.next = Some((after(600), if g.ap_full { S::ApFull } else { to }));
                 }
             }
             S::FruitCount if inside(p, COUNT_OK) => {
@@ -613,8 +632,28 @@ fn stops_without_tapping_when_out_of_ap() {
     assert!(taps_in(&o, S::Stamina).is_empty());
 }
 
+/// 兩個伺服器各跑一次，結果要相同；回傳日版的。
+fn on_both(run: impl Fn(Server) -> Outcome) -> Outcome {
+    let [jp, tw] = SERVERS.map(run);
+    // 認不得的數量不同，所以 `OutOfSync` 只比對種類
+    let why = |o: &Outcome| match &o.reason {
+        StopReason::OutOfSync(_) => "OutOfSync".into(),
+        r => format!("{r:?}"),
+    };
+    let screens = |o: &Outcome| o.taps.iter().map(|t| t.0).collect::<Vec<_>>();
+    assert_eq!((why(&jp), jp.runs, &jp.ate), (why(&tw), tw.runs, &tw.ate), "{:?}", tw.logs);
+    assert_eq!((screens(&jp), jp.drags.len()), (screens(&tw), tw.drags.len()));
+    jp
+}
+
 /// 會用蘋果的設定，並檢查體力畫面上只點過金蘋果那一列。
-fn play_with_apples(gold_apples: u32, max_runs: u32, setup: impl FnOnce(&mut Game)) -> (Outcome, usize) {
+fn play_with_apples(gold_apples: u32, max_runs: u32, setup: impl Fn(&mut Game)) -> (Outcome, usize) {
+    let o = on_both(|server| play_with_apples_on(server, gold_apples, max_runs, &setup).0);
+    let used = taps_in(&o, S::AppleConfirm).len();
+    (o, used)
+}
+
+fn play_with_apples_on(server: Server, gold_apples: u32, max_runs: u32, setup: impl Fn(&mut Game)) -> (Outcome, usize) {
     let mut y = 0;
     let o = play(
         |g| {
@@ -622,7 +661,7 @@ fn play_with_apples(gold_apples: u32, max_runs: u32, setup: impl FnOnce(&mut Gam
             setup(g);
             y = g.apple_y;
         },
-        RunConfig { gold_apples: gold_apples.into(), max_runs, ..cfg() },
+        RunConfig { server, gold_apples: gold_apples.into(), max_runs, ..cfg() },
     );
     assert!(taps_in(&o, S::Stamina).iter().all(|&p| inside(p, apple_row(y))), "{:?}", o.taps);
     let ok = Region { x: APPLE_OK.0, y: APPLE_OK.1, w: 180, h: 90 };
@@ -679,43 +718,47 @@ fn does_not_eat_when_unsure() {
     let (o, used) = play_with_apples(3, 5, |g| g.after_apple = Some(S::AppleConfirm));
     assert!(matches!(o.reason, StopReason::OutOfSync(_)) && used == 1, "{:?}", o.logs);
     // 試跑
-    let o = play(|g| g.ap_runs = 0, RunConfig { gold_apples: FruitLimit::Count(3), dry_run: true, ..cfg() });
+    let eat = |server| RunConfig { server, gold_apples: FruitLimit::Count(3), ..cfg() };
+    let o = on_both(|server| play(|g| g.ap_runs = 0, RunConfig { dry_run: true, ..eat(server) }));
     assert!(matches!(&o.reason, StopReason::NoApple(m) if m.contains("試跑")) && none(&o), "{:?}", o.logs);
 }
 
 #[test]
 fn never_presses_a_confirm_dialog_it_did_not_open() {
-    let o = play(|g| g.state = S::AppleConfirm, RunConfig { gold_apples: FruitLimit::Count(3), ..cfg() });
+    let eat = |server| RunConfig { server, gold_apples: FruitLimit::Count(3), ..cfg() };
+    let o = on_both(|server| play(|g| g.state = S::AppleConfirm, eat(server)));
     assert!(matches!(o.reason, StopReason::Stuck(_)) && o.taps.is_empty() && o.swipes == 0, "{:?}", o.logs);
 }
 
+/// 吃果實途中遇到「AP已滿」：只有關閉鈕，不可以按。
 #[test]
-fn apples_are_refused_on_tw() {
-    let tw = RunConfig { server: Server::Tw, ..cfg() };
-    for cfg in [
-        RunConfig { gold_apples: FruitLimit::Count(1), ..tw.clone() },
-        RunConfig { silver_apples: FruitLimit::Count(1), ..tw.clone() },
-        RunConfig { blue_apples: FruitLimit::Count(1), ..tw.clone() },
-        RunConfig { copper_apples: FruitLimit::Count(1), ..tw.clone() },
-        RunConfig { copper_apples: FruitLimit::Unlimited, ..tw.clone() },
-    ] {
-        let clock = FakeClock::default();
-        let dev = FakeDevice { game: Default::default(), clock: clock.clone(), tpl: Arc::new(Templates::load(Server::Tw)) };
-        let r = Runner::new(Box::new(dev), Box::new(clock), cfg, None, Default::default(), Box::new(|_| {}));
-        assert!(matches!(r.err(), Some(StopReason::Config(m)) if m.contains("日版")));
+fn stops_when_ap_is_already_full() {
+    for f in Fruit::ALL {
+        let mut limits = [0; 4];
+        limits[f as usize] = 1;
+        let o = play_with_fruits(limits, 3, |g| (g.ap_runs, g.ap_full) = (0, true));
+        assert!(matches!(o.reason, StopReason::OutOfSync(_)) && o.ate.is_empty(), "{:?}", o.logs);
+        assert!(taps_in(&o, S::ApFull).is_empty() && taps_in(&o, S::FruitList).len() == 1, "{:?}", o.taps);
     }
+    // 一開始就停在這個視窗
+    let o = play_with_fruits([9; 4], 3, |g| g.state = S::ApFull);
+    assert!(o.reason == StopReason::QuestClosed && o.taps.is_empty() && o.ate.is_empty(), "{:?}", o.logs);
 }
 
 /// 用完整清單跑，並檢查從頭到尾沒有碰到不該碰的地方。上限順序同 `Fruit::ALL`。
-fn play_with_fruits<L: Into<FruitLimit>>(limits: [L; 4], max_runs: u32, setup: impl FnOnce(&mut Game)) -> Outcome {
+fn play_with_fruits<L: Into<FruitLimit>>(limits: [L; 4], max_runs: u32, setup: impl Fn(&mut Game)) -> Outcome {
     let limits = limits.map(Into::into);
+    on_both(|server| play_with_fruits_on(server, limits, max_runs, &setup))
+}
+
+fn play_with_fruits_on(server: Server, limits: [FruitLimit; 4], max_runs: u32, setup: impl Fn(&mut Game)) -> Outcome {
     let [copper_apples, blue_apples, silver_apples, gold_apples] = limits;
     let o = play(
         |g| {
             (g.ap_runs, g.low_ap) = (1, S::FruitList);
             setup(g);
         },
-        RunConfig { copper_apples, blue_apples, silver_apples, gold_apples, max_runs, ..cfg() },
+        RunConfig { server, copper_apples, blue_apples, silver_apples, gold_apples, max_runs, ..cfg() },
     );
     // 只點名稱：不會碰到清單外的「閉じる」「苗木交換」，也不會碰到捲軸
     let names = Region { x: 900, y: LIST.y + 40, w: 300, h: LIST.h - 200 };
@@ -791,23 +834,23 @@ const ANY: FruitLimit = FruitLimit::Unlimited;
 
 #[test]
 fn unlimited_goes_past_99_until_the_fruit_or_runs_are_used_up() {
-    let many = |g: &mut Game| (g.ap_runs, g.short_runs, g.owned, g.needs) = (0, true, [108, 99, 1, 99], [9, 1, 1, 1]);
+    let many = |g: &mut Game| (g.ap_runs, g.short_runs, g.owned, g.needs) = (0, true, [104, 99, 1, 99], [8, 1, 1, 1]);
     let few = FruitLimit::Count;
-    // 銅蘋果 9 顆一次，用完 108 顆後換銀蘋果；沒勾選的藍、金蘋果不用
+    // 銅蘋果 8 顆一次，用完 104 顆後換銀蘋果；沒勾選的藍、金蘋果不用
     let o = play_with_fruits([ANY, few(0), ANY, few(0)], 99, many);
-    assert_eq!(o.ate, [vec![(Copper, 9); 12], vec![(Silver, 1)]].concat(), "{:?}", o.logs);
-    assert_eq!(o.runs, 13);
+    assert_eq!(o.ate, [vec![(Copper, 8); 13], vec![(Silver, 1)]].concat(), "{:?}", o.logs);
+    assert_eq!(o.runs, 14);
     assert_eq!(no_apple(&o), "銅蘋果已經用完；銀蘋果已經用完");
-    assert!(has_log(&o, "使用銅蘋果（第 100–108 顆，不限）") && has_log(&o, "使用銀蘋果（第 1 顆，不限）"));
-    assert!(o.logs.contains(&"共使用 108 顆銅蘋果、1 顆銀蘋果".to_string()), "{:?}", o.logs);
+    assert!(has_log(&o, "使用銅蘋果（第 97–104 顆，不限）") && has_log(&o, "使用銀蘋果（第 1 顆，不限）"));
+    assert!(o.logs.contains(&"共使用 104 顆銅蘋果、1 顆銀蘋果".to_string()), "{:?}", o.logs);
 
     // 刷滿場數就停
     let o = play_with_fruits([ANY; 4], 2, many);
-    assert_eq!((o.reason, o.runs, o.ate), (StopReason::RunLimit, 2, vec![(Copper, 9); 2]));
+    assert_eq!((o.reason, o.runs, o.ate), (StopReason::RunLimit, 2, vec![(Copper, 8); 2]));
 
     // 有上限的先用到上限，再換不限的；反過來也一樣
-    let o = play_with_fruits([few(9), ANY, few(0), few(0)], 3, many);
-    assert_eq!((o.reason, o.ate), (StopReason::RunLimit, vec![(Copper, 9), (Blue, 1), (Blue, 1)]));
+    let o = play_with_fruits([few(8), ANY, few(0), few(0)], 3, many);
+    assert_eq!((o.reason, o.ate), (StopReason::RunLimit, vec![(Copper, 8), (Blue, 1), (Blue, 1)]));
     let o = play_with_fruits([few(0), ANY, few(1), few(0)], 9, |g| {
         many(g);
         g.owned[1] = 2;
@@ -833,7 +876,9 @@ fn unlimited_keeps_every_other_check() {
     }
     // 試跑不使用
     let all = RunConfig { copper_apples: ANY, blue_apples: ANY, silver_apples: ANY, gold_apples: ANY, ..cfg() };
-    let o = play(|g| (g.ap_runs, g.low_ap) = (0, S::FruitList), RunConfig { dry_run: true, ..all });
+    let o = on_both(|server| {
+        play(|g| (g.ap_runs, g.low_ap) = (0, S::FruitList), RunConfig { server, dry_run: true, ..all.clone() })
+    });
     assert!(matches!(o.reason, StopReason::NoApple(_)) && o.ate.is_empty());
 }
 
@@ -854,9 +899,15 @@ fn does_not_eat_an_unreadable_amount() {
         assert!(o.ate.is_empty());
         assert!(taps_in(&o, S::FruitCount).iter().all(|&p| inside(p, COUNT_CANCEL)));
     }
-    for n in [2, 4, 5, 6, 7, 8, 9] {
+    for n in [2, 4, 5, 6, 7, 8] {
         assert_eq!(play_with_fruits([99; 4], 1, |g| (g.ap_runs, g.needs[0]) = (0, n)).ate, [(Copper, n)]);
     }
+    // 台版沒有 9 的素材
+    let nine = |server| play_with_fruits_on(server, [FruitLimit::Count(99); 4], 1, |g| (g.ap_runs, g.needs[0]) = (0, 9));
+    assert_eq!(nine(Server::Jp).ate, [(Copper, 9)]);
+    let o = nine(Server::Tw);
+    assert!(matches!(&o.reason, StopReason::OutOfSync(m) if m.contains("1–8 顆")) && o.ate.is_empty(), "{:?}", o.logs);
+    assert!(taps_in(&o, S::FruitCount).iter().all(|&p| inside(p, COUNT_CANCEL)));
 }
 
 #[test]
@@ -892,10 +943,11 @@ fn gold_apple_may_use_either_dialog() {
 
 #[test]
 fn dry_run_never_eats() {
-    let o = play(
+    let few = FruitLimit::Count(9);
+    let o = on_both(|server| play(
         |g| (g.ap_runs, g.low_ap) = (0, S::FruitList),
-        RunConfig { copper_apples: FruitLimit::Count(9), blue_apples: FruitLimit::Count(9), silver_apples: FruitLimit::Count(9), gold_apples: FruitLimit::Count(9), dry_run: true, ..cfg() },
-    );
+        RunConfig { server, copper_apples: few, blue_apples: few, silver_apples: few, gold_apples: few, dry_run: true, ..cfg() },
+    ));
     assert!(no_apple(&o).contains("試跑") && taps_in(&o, S::FruitList).is_empty() && o.drags.is_empty());
 }
 
@@ -1340,7 +1392,7 @@ fn stops_in_battle_when_ai_says_stop_or_fails() {
     assert!(matches!(missing.reason, StopReason::Config(_)) && missing.taps.is_empty());
 }
 
-// ---- 選目標視窗與角色狀態視窗 ----
+// ---- 選目標視窗與角色狀態視窗，兩個伺服器都要支援 ----
 
 fn skill_taps(o: &Outcome, i: usize) -> usize {
     taps_in(o, S::Battle).into_iter().filter(|q| near(*q, loc::servant_skill(i))).count()
@@ -1356,72 +1408,88 @@ fn on_portrait(o: &Outcome) -> bool {
 
 #[test]
 fn unneeded_targets_are_skipped() {
-    // 只有 b 會出現選目標視窗；a、c 的目標是多餘的
-    let o = play(|g| g.targeted = vec![1], RunConfig { script: "a3b2,#,c14,#,56".into(), ..cfg() });
-    assert_eq!((o.reason.clone(), o.runs), (StopReason::RunLimit, 1), "{:?}", o.logs);
-    assert!(!on_portrait(&o) && taps_in(&o, S::Status).is_empty() && taps_in(&o, S::Skill).iter().all(|p| near(*p, loc::CLOSE_EXTRA)));
-    assert_eq!(o.logs.iter().filter(|l| l.contains("略過目標")).count(), 2, "{:?}", o.logs);
-    assert_eq!([0, 1, 2].map(|i| skill_taps(&o, i)), [1; 3]);
-    let chosen = taps_in(&o, S::Target);
-    assert!(chosen.len() == 1 && near(chosen[0], loc::skill_target(1)), "{chosen:?}");
+    for server in SERVERS {
+        // 只有 b 會出現選目標視窗；a、c 的目標是多餘的
+        let o = play(|g| g.targeted = vec![1], RunConfig { script: "a3b2,#,c14,#,56".into(), server, ..cfg() });
+        assert_eq!((o.reason.clone(), o.runs), (StopReason::RunLimit, 1), "{:?}", o.logs);
+        assert!(!on_portrait(&o) && taps_in(&o, S::Status).is_empty() && taps_in(&o, S::Skill).iter().all(|p| near(*p, loc::CLOSE_EXTRA)));
+        assert_eq!(o.logs.iter().filter(|l| l.contains("略過目標")).count(), 2, "{:?}", o.logs);
+        assert_eq!([0, 1, 2].map(|i| skill_taps(&o, i)), [1; 3]);
+        let chosen = taps_in(&o, S::Target);
+        assert!(chosen.len() == 1 && near(chosen[0], loc::skill_target(1)), "{chosen:?}");
+    }
 }
 
 #[test]
 fn stops_when_the_script_lacks_a_needed_target() {
-    let o = play(|g| g.targeted = vec![1], cfg());
-    assert!(matches!(&o.reason, StopReason::Config(m) if m.contains("從者 1 技能 2") && m.contains("補上目標")), "{:?}", o.logs);
-    assert!(taps_in(&o, S::Target).is_empty() && !on_portrait(&o));
+    for server in SERVERS {
+        let o = play(|g| g.targeted = vec![1], RunConfig { server, ..cfg() });
+        assert!(matches!(&o.reason, StopReason::Config(m) if m.contains("從者 1 技能 2") && m.contains("補上目標")), "{:?}", o.logs);
+        assert!(taps_in(&o, S::Target).is_empty() && !on_portrait(&o));
+    }
 }
 
 #[test]
 fn never_touches_a_target_dialog_it_did_not_open() {
-    let o = play(|g| g.state = S::Target, cfg());
-    assert!(matches!(&o.reason, StopReason::Stuck(m) if m.contains("選擇技能目標")), "{:?}", o.logs);
-    assert!(o.taps.is_empty());
+    for server in SERVERS {
+        let o = play(|g| g.state = S::Target, RunConfig { server, ..cfg() });
+        assert!(matches!(&o.reason, StopReason::Stuck(m) if m.contains("選擇技能目標")), "{:?}", o.logs);
+        assert!(o.taps.is_empty());
+    }
 }
 
 /// 任何一次拍到戰鬥指令畫面時都可能冒出狀態視窗，包含回合開始、技能後與攻擊前。
 #[test]
 fn closes_the_status_window_and_carries_on() {
-    // 從倒數第二波開始，兩個回合都有技能
-    let run = |at| {
-        let cfg = RunConfig { script: "ab4,#,c5".into(), ..cfg() };
-        play(|g| (g.state, g.wave, g.status_at) = (S::Battle, 1, at), cfg)
-    };
-    let normal = run(None);
-    let battle = |o: &Outcome| -> Vec<Point> {
-        taps_in(o, S::Battle).into_iter().filter(|p| !near(*p, loc::CLOSE_EXTRA)).collect()
-    };
-    let mut seen = 0;
-    for at in 0.. {
-        let o = run(Some(at));
-        assert_eq!((o.reason.clone(), o.runs), (StopReason::RunLimit, 1), "{at}: {:?}", o.logs);
-        assert_eq!((battle(&o), taps_in(&o, S::Cards)), (battle(&normal), taps_in(&normal, S::Cards)), "{at}");
-        let closed = taps_in(&o, S::Status);
-        if closed.is_empty() {
-            break;
+    for server in SERVERS {
+        // 從倒數第二波開始，兩個回合都有技能
+        let run = |at| {
+            let cfg = RunConfig { script: "ab4,#,c5".into(), server, ..cfg() };
+            play(|g| (g.state, g.wave, g.status_at) = (S::Battle, 1, at), cfg)
+        };
+        let normal = run(None);
+        let battle = |o: &Outcome| -> Vec<Point> {
+            taps_in(o, S::Battle).into_iter().filter(|p| !near(*p, loc::CLOSE_EXTRA)).collect()
+        };
+        let mut seen = 0;
+        for at in 0.. {
+            let o = run(Some(at));
+            assert_eq!((o.reason.clone(), o.runs), (StopReason::RunLimit, 1), "{at}: {:?}", o.logs);
+            assert_eq!((battle(&o), taps_in(&o, S::Cards)), (battle(&normal), taps_in(&normal, S::Cards)), "{at}");
+            let closed = taps_in(&o, S::Status);
+            if closed.is_empty() {
+                break;
+            }
+            assert!(closed.len() == 1 && near(closed[0], STATUS_X), "{at}: {closed:?}");
+            assert!(has_log(&o, "關閉角色狀態視窗"));
+            seen += 1;
         }
-        assert!(closed.len() == 1 && near(closed[0], STATUS_X), "{at}: {closed:?}");
-        assert!(has_log(&o, "關閉角色狀態視窗"));
-        seen += 1;
+        // 兩個回合的開始與攻擊前，加上三個技能的施放前後
+        assert_eq!(seen, 10);
     }
-    // 兩個回合的開始與攻擊前，加上三個技能的施放前後
-    assert_eq!(seen, 10);
 }
 
 #[test]
 fn stops_when_the_status_window_stays_open() {
-    let o = play(|g| (g.status_at, g.status_stuck) = (Some(4), true), cfg());
-    assert!(matches!(&o.reason, StopReason::Stuck(m) if m.contains("角色狀態視窗")), "{:?}", o.logs);
-    let tried = taps_in(&o, S::Status);
-    assert!(tried.len() == 3 && tried.iter().all(|p| near(*p, STATUS_X)), "{tried:?}");
+    for server in SERVERS {
+        let o = play(|g| (g.status_at, g.status_stuck) = (Some(4), true), RunConfig { server, ..cfg() });
+        assert!(matches!(&o.reason, StopReason::Stuck(m) if m.contains("角色狀態視窗")), "{:?}", o.logs);
+        let tried = taps_in(&o, S::Status);
+        assert!(tried.len() == 3 && tried.iter().all(|p| near(*p, STATUS_X)), "{tried:?}");
+    }
 }
 
-/// 依序給 `Learner` 看畫面；每一格是「這張畫面，以及看著它時的點擊」，最後補上攻擊與出卡。
+/// 依序給 `Learner` 看畫面；每一格是「這張畫面，以及看著它時的點擊」，最後補上攻擊與出卡。兩個伺服器要學到相同的腳本。
 fn learned(seen: &[(S, &[Point])]) -> String {
+    let [jp, tw] = SERVERS.map(|s| learned_on(s, seen));
+    assert_eq!(jp, tw);
+    jp
+}
+
+fn learned_on(server: Server, seen: &[(S, &[Point])]) -> String {
     let game = Arc::new(Mutex::new(Game::default()));
-    let mut dev = FakeDevice { game: game.clone(), clock: FakeClock::default(), tpl: Arc::new(Templates::load(Server::Jp)) };
-    let mut l = learn::Learner::new(Server::Jp);
+    let mut dev = FakeDevice { game: game.clone(), clock: FakeClock::default(), tpl: Arc::new(Templates::load(server)) };
+    let mut l = learn::Learner::new(server);
     let mut before = vec![];
     let cards = [loc::card(0), loc::card(1), loc::card(2)];
     let all = [&[(S::Party, &[] as &[Point])], seen, &[(S::Battle, &[loc::ATTACK]), (S::Cards, &cards), (S::Animation, &[])]];
