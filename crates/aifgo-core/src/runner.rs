@@ -5,6 +5,7 @@
 //! - 敗北對話框有聖晶石選項，偵測到就停止，不點擊。
 //! - 體力不足時預設停止。使用者可以勾選要用的果實，各有數量上限；有任何不確定就停止。
 //! - 每次出擊前檢查次數上限；前景不是 FGO 就停止。
+//! - 試跑絕不出發：只有從關卡列表進來，才確定會先經過隊伍確認，其他起點都不操作。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -168,6 +169,8 @@ pub enum StopReason {
     Cancelled,
     RunLimit,
     DryRun,
+    /// 試跑時停在可能直接出發，或已經出發後的畫面。
+    DryRunStart(Screen),
     /// 體力不足，而且沒有勾選任何果實。
     ApEmpty,
     /// 體力不足，勾選的果實都不能用。
@@ -197,7 +200,16 @@ pub enum StopReason {
 impl StopReason {
     /// 正常會遇到的結束方式，不是程式或辨識出錯。
     pub fn expected(&self) -> bool {
-        matches!(self, Self::Cancelled | Self::RunLimit | Self::DryRun | Self::ApEmpty | Self::InventoryFull | Self::QuestClosed)
+        matches!(
+            self,
+            Self::Cancelled
+                | Self::RunLimit
+                | Self::DryRun
+                | Self::DryRunStart(_)
+                | Self::ApEmpty
+                | Self::InventoryFull
+                | Self::QuestClosed
+        )
     }
 
     pub fn message(&self) -> String {
@@ -205,6 +217,14 @@ impl StopReason {
             Self::Cancelled => "已手動停止".into(),
             Self::RunLimit => "已達設定的場數".into(),
             Self::DryRun => "試跑完成，停在出發前，沒有消耗體力".into(),
+            Self::DryRunStart(s) => {
+                let how = match s {
+                    Screen::Repeat => "請先在遊戲按「關閉」（日版為「閉じる」）回到關卡列表，再按「開始」",
+                    Screen::Support => "無法確定選完助戰會不會直接出發，請先在遊戲回到關卡列表，再按「開始」",
+                    _ => "請先在遊戲回到關卡列表，再按「開始」",
+                };
+                format!("試跑要從關卡列表開始，目前在「{}」，沒有繼續操作。{how}", s.label())
+            }
             Self::ApEmpty => "體力不足，已停止（沒有使用蘋果或聖晶石）".into(),
             Self::NoApple(d) => format!("體力不足，已停止：{d}"),
             Self::Defeated => "戰鬥敗北，已停止（沒有使用令咒或聖晶石）".into(),
@@ -280,6 +300,8 @@ pub struct Runner<'a> {
     eaten: [u32; 4],
     /// 吃完果實後，還沒進入戰鬥。
     just_ate: bool,
+    /// 這次由程式從關卡列表點了關卡，所以出發前一定會停在隊伍確認。
+    from_menu: bool,
 }
 
 impl<'a> Runner<'a> {
@@ -322,6 +344,7 @@ impl<'a> Runner<'a> {
             last_fg_check: None,
             eaten: [0; 4],
             just_ate: false,
+            from_menu: false,
         })
     }
 
@@ -369,6 +392,9 @@ impl<'a> Runner<'a> {
             } else {
                 repeated += 1;
             }
+            if let Some(screen) = screen {
+                self.check_dry_run(screen)?;
+            }
             match found {
                 // 確認與選目標視窗只由打開它的流程處理，這裡不按
                 None | Some((Screen::Confirm | Screen::FruitCount | Screen::SelectTarget, _)) => {
@@ -396,6 +422,20 @@ impl<'a> Runner<'a> {
         }
     }
 
+    /// 試跑時，只有確定不會出發的畫面才能繼續。
+    fn check_dry_run(&self, screen: Screen) -> Res<()> {
+        let safe = match screen {
+            Screen::Menu | Screen::Party => true,
+            // 這些畫面本來就不會按，由原本的流程說明原因
+            Screen::Stamina | Screen::Withdraw | Screen::InventoryFull | Screen::OutOfPods => true,
+            Screen::Confirm | Screen::FruitCount => true,
+            // 連線重試會重送先前的操作，可能就是出發
+            Screen::Support | Screen::Retry | Screen::CeDetails | Screen::ServantStatus => self.from_menu,
+            _ => false,
+        };
+        if safe || !self.cfg.dry_run { Ok(()) } else { Err(StopReason::DryRunStart(screen)) }
+    }
+
     fn handle(&mut self, screen: Screen, found_at: Point, frame: &Frame) -> Res<()> {
         match screen {
             Screen::Stamina => self.recover_ap()?,
@@ -411,7 +451,18 @@ impl<'a> Runner<'a> {
             }
             Screen::Menu => {
                 self.before_next_run()?;
-                self.open_quest(frame)?;
+                if self.cfg.dry_run && !self.from_menu {
+                    // 「連續出擊」視窗可能正要打開，關卡的位置會和它的按鈕重疊
+                    self.sleep(ms(1000))?;
+                    let frame = self.frame()?;
+                    if !detect(&frame, &self.tpl).is_some_and(|f| f.0 == Screen::Menu) {
+                        return Ok(());
+                    }
+                    self.open_quest(&frame)?;
+                } else {
+                    self.open_quest(frame)?;
+                }
+                self.from_menu = true;
                 self.leave(Screen::Menu)?;
             }
             Screen::Repeat => {
@@ -430,11 +481,7 @@ impl<'a> Runner<'a> {
                 self.tap(frame, loc::START_QUEST)?;
                 self.sleep(ms(2000))?;
             }
-            Screen::Retry => {
-                self.warn("連線中斷，重試");
-                self.tap(frame, found_at)?;
-                self.sleep(ms(2000))?;
-            }
+            Screen::Retry => self.reconnect(frame, found_at)?,
             Screen::Bond | Screen::Result | Screen::QuestReward => self.tap(frame, loc::RESULT_NEXT)?,
             Screen::Drops => self.tap(frame, loc::MAT_REWARDS.center())?,
             Screen::FriendRequest => self.tap(frame, loc::FRIEND_REQUEST_REJECT)?,
@@ -812,7 +859,10 @@ impl<'a> Runner<'a> {
             .map_err(|e| StopReason::Ai(e.to_string()))?;
         let ai = self.ai.as_mut().ok_or_else(|| StopReason::Ai("沒有設定 AI".into()))?;
         let notes: Vec<&Watch> = notes.iter().collect();
-        let (advice, reason) = advise(ai.as_mut(), &jpeg, &notes, &plan, when).map_err(StopReason::Ai)?;
+        let reply = advise(ai.as_mut(), &jpeg, &notes, &plan, when);
+        // 等待 AI 時可能按了停止
+        self.check_cancel()?;
+        let (advice, reason) = reply.map_err(StopReason::Ai)?;
         match advice {
             Advice::Follow => {
                 self.log(format!("AI：照原定操作（{reason}）"));
@@ -1057,6 +1107,7 @@ impl<'a> Runner<'a> {
             let frame = self.capture()?;
             let status = self.tpl.dialogs.as_ref().and_then(|d| d.servant_status(&frame));
             let Some(close) = status else { return Ok(frame) };
+            self.check_dry_run(Screen::ServantStatus)?;
             self.warn("關閉角色狀態視窗");
             self.tap(&frame, close.region.center())?;
             self.sleep(ms(800))?;
@@ -1102,9 +1153,7 @@ impl<'a> Runner<'a> {
                 }
             }
             if let Some(m) = frame.find(self.tpl.get(Tpl::Retry), loc::RETRY, MIN_SCORE) {
-                self.warn("連線中斷，重試");
-                self.tap(&frame, m.region.center())?;
-                self.sleep(ms(2000))?;
+                self.reconnect(&frame, m.region.center())?;
                 if self.clock.now() - start > timeout {
                     return Ok(false);
                 }
@@ -1118,6 +1167,13 @@ impl<'a> Runner<'a> {
             }
             self.sleep(ms(200))?;
         }
+    }
+
+    fn reconnect(&mut self, frame: &Frame, at: Point) -> Res<()> {
+        self.check_dry_run(Screen::Retry)?;
+        self.warn("連線中斷，重試");
+        self.tap(frame, at)?;
+        self.sleep(ms(2000))
     }
 
     fn check_foreground(&mut self) -> Res<()> {

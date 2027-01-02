@@ -54,6 +54,8 @@ enum S {
     ApFull,
     Withdraw,
     Unknown,
+    /// 只有一個樣板的畫面，點了沒有反應。
+    Show(Tpl, Region),
 }
 
 struct Game {
@@ -389,6 +391,7 @@ impl Device for FakeDevice {
                 self.paste(&mut img, Tpl::Confirm, loc::CONFIRM);
                 self.paste(&mut img, Tpl::Close, loc::OUT_OF_PODS);
             }
+            S::Show(t, r) => self.paste(&mut img, t, r),
             S::Withdraw => self.paste(&mut img, Tpl::Withdraw, loc::WITHDRAW),
             S::Party => {
                 self.paste(&mut img, Tpl::Party, loc::PARTY);
@@ -467,16 +470,17 @@ impl Device for FakeDevice {
             }
             S::Support => {
                 g.wave = 0;
-                g.ap_runs -= 1;
-                // 只有從關卡列表進來才會經過隊伍確認
-                if !g.taps.iter().any(|t| t.0 == S::Repeat) {
+                // 只有從關卡列表進來才會經過隊伍確認；出發時才扣體力
+                if g.came_from != S::Repeat {
                     g.state = S::Party;
                 } else {
+                    g.ap_runs -= 1;
                     g.state = S::Animation;
                     g.next = Some((after(6000), S::Battle));
                 }
             }
             S::Party if near(p, loc::START_QUEST) => {
+                g.ap_runs -= 1;
                 g.state = S::Animation;
                 g.next = Some((after(8000), S::Battle));
             }
@@ -552,6 +556,7 @@ struct Outcome {
     refreshes: u32,
     drags: Vec<(Point, Point)>,
     ate: Vec<(Fruit, u32)>,
+    ap_runs: u32,
 }
 
 fn play(setup: impl FnOnce(&mut Game), cfg: RunConfig) -> Outcome {
@@ -596,7 +601,7 @@ fn play_with_ai(
     let logs = logs.lock().unwrap().clone();
     let g = game.lock().unwrap();
     let (taps, drags, ate) = (g.taps.clone(), g.drags.clone(), g.ate.clone());
-    Outcome { reason, runs, taps, logs, swipes: g.swipes, refreshes: g.refreshes, drags, ate }
+    Outcome { reason, runs, taps, logs, swipes: g.swipes, refreshes: g.refreshes, drags, ate, ap_runs: g.ap_runs }
 }
 
 fn cfg() -> RunConfig {
@@ -1219,6 +1224,81 @@ fn dry_run_stops_at_party_screen() {
     assert!(taps_in(&o, S::Party).is_empty());
 }
 
+/// 從 `start` 開始試跑，兩個伺服器都要完全沒有出發、沒有扣體力也沒有吃果實。
+fn dry_run_from(start: S, support: SupportMode, setup: impl Fn(&mut Game)) -> Outcome {
+    on_both(|server| {
+        let few = FruitLimit::Count(3);
+        let cfg = RunConfig {
+            server,
+            support,
+            dry_run: true,
+            skip_story: true,
+            max_runs: 3,
+            copper_apples: few,
+            blue_apples: few,
+            silver_apples: few,
+            gold_apples: few,
+            ..cfg()
+        };
+        let before = std::cell::Cell::new(0);
+        let o = play(
+            |g| {
+                g.state = start;
+                setup(g);
+                before.set(g.ap_runs);
+            },
+            cfg,
+        );
+        assert!(o.ate.is_empty() && o.ap_runs == before.get(), "{start:?} {server:?}：{:?}", o.logs);
+        assert!(taps_in(&o, S::Repeat).is_empty(), "{:?}", o.taps);
+        assert!(!o.taps.iter().any(|t| t.0 == S::Party && near(t.1, loc::START_QUEST)), "{:?}", o.taps);
+        assert!(o.reason.expected() || matches!(o.reason, StopReason::NoApple(_)), "{:?}", o.logs);
+        o
+    })
+}
+
+#[test]
+fn dry_run_never_departs_from_any_screen() {
+    use Screen as At;
+    let show = |t, r| S::Show(t, r);
+    for (start, want) in [
+        (S::Repeat, At::Repeat),
+        (S::Support, At::Support),
+        (S::Battle, At::Battle),
+        (S::Target, At::SelectTarget),
+        (S::Status, At::ServantStatus),
+        (S::Result, At::Result),
+        (show(Tpl::Bond, loc::BOND), At::Bond),
+        (show(Tpl::MasterExp, loc::MASTER_EXP), At::Result),
+        (show(Tpl::MatRewards, loc::MAT_REWARDS), At::Drops),
+        (show(Tpl::QuestReward, loc::QUEST_REWARD), At::QuestReward),
+        (show(Tpl::FriendRequest, loc::FRIEND_REQUEST), At::FriendRequest),
+        (show(Tpl::StorySkip, loc::STORY_SKIP), At::StorySkip),
+        (show(Tpl::Retry, loc::RETRY), At::Retry),
+    ] {
+        // 助戰畫面之後可能直接進入戰鬥
+        let o = dry_run_from(start, SupportMode::First, |g| g.came_from = S::Repeat);
+        assert_eq!(o.reason, StopReason::DryRunStart(want), "{:?}", o.logs);
+        assert!(o.taps.is_empty() && o.swipes == 0, "{start:?}：{:?}", o.taps);
+        assert!(o.logs.last().unwrap().contains("試跑要從關卡列表開始"), "{:?}", o.logs);
+    }
+}
+
+#[test]
+fn dry_run_from_the_quest_list_still_reaches_the_party_screen() {
+    for (start, taps) in [(S::Menu, vec![S::Menu, S::Support]), (S::Party, vec![])] {
+        let o = dry_run_from(start, SupportMode::First, |_| {});
+        assert_eq!(o.reason, StopReason::DryRun, "{:?}", o.logs);
+        assert_eq!(o.taps.iter().map(|t| t.0).collect::<Vec<_>>(), taps);
+    }
+    // 體力不足
+    let o = dry_run_from(S::Menu, SupportMode::First, |g| (g.ap_runs, g.low_ap) = (0, S::FruitList));
+    assert!(matches!(o.reason, StopReason::NoApple(_)) && o.taps.len() == 1, "{:?}", o.logs);
+    // 剛看到關卡列表，「連續出擊」視窗就跳出來
+    let o = dry_run_from(S::Menu, SupportMode::First, |g| g.next = Some((Duration::from_millis(300), S::Repeat)));
+    assert!(o.reason == StopReason::DryRunStart(Screen::Repeat) && o.taps.is_empty(), "{:?}", o.logs);
+}
+
 #[test]
 fn demo_must_start_from_the_quest_list_and_win() {
     let err = |setup: fn(&mut Game), plan| match demonstrate(plan, setup) {
@@ -1390,6 +1470,27 @@ fn stops_in_battle_when_ai_says_stop_or_fails() {
     assert!([stop, fail].iter().all(|o| o.taps.last().unwrap().0 == S::Cards));
     let missing = run(None);
     assert!(matches!(missing.reason, StopReason::Config(_)) && missing.taps.is_empty());
+}
+
+/// 等待回覆時被按下停止。
+struct StoppedAi(Arc<AtomicBool>);
+
+impl Ai for StoppedAi {
+    fn ask(&mut self, _: &ai::Ask) -> Result<String, String> {
+        self.0.store(true, Ordering::Relaxed);
+        Err("中斷".into())
+    }
+}
+
+#[test]
+fn stopping_while_the_ai_thinks_is_not_an_error() {
+    let p = watched(When::BeforeSkills);
+    let clock = FakeClock::default();
+    let game = Arc::new(Mutex::new(Game::default()));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let dev = FakeDevice { game, clock: clock.clone(), tpl: Arc::new(Templates::load(Server::Jp)) };
+    let r = Runner::new(Box::new(dev), Box::new(clock), demo_cfg(&p), Some(p), cancel.clone(), Box::new(|_| {}));
+    assert_eq!(r.unwrap().with_ai(Some(Box::new(StoppedAi(cancel)))).run().0, StopReason::Cancelled);
 }
 
 // ---- 選目標視窗與角色狀態視窗，兩個伺服器都要支援 ----

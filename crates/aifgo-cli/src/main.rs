@@ -74,7 +74,7 @@ enum Cmd {
         /// 照著示範刷（由 learn 產生的檔案），會取代腳本、色卡與助戰設定
         #[arg(long, conflicts_with_all = ["script", "colors", "first_support"])]
         profile: Option<PathBuf>,
-        /// 停在隊伍確認畫面，不出發也不消耗體力
+        /// 停在隊伍確認畫面，不出發也不消耗體力。要從關卡列表開始
         #[arg(long)]
         dry_run: bool,
         #[command(flatten)]

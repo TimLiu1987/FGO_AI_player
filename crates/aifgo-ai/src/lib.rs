@@ -1,6 +1,7 @@
 //! 使用者自選的 AI：Claude、Gemini，或任何 OpenAI 相容端點（LM Studio、Ollama 等）。
 
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::time::Duration;
 
 use aifgo_core::ai::{Ai, Ask};
@@ -13,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 mod keys;
+mod retry;
 mod vision;
 pub use keys::{load_key, save_key};
 pub use vision::{ready, test_vision, NotReady, Vision};
@@ -78,11 +80,11 @@ pub fn list_models(cfg: &AiConfig) -> Result<Vec<Model>, String> {
     match cfg.provider {
         Provider::Claude => claude_models(&claude_client(cfg)?),
         Provider::Gemini => {
-            let v = get(&format!("{GEMINI}/models?pageSize=1000"), "x-goog-api-key", &cfg.key).map_err(|f| f.message)?;
+            let v = get(&format!("{GEMINI}/models?pageSize=1000"), "x-goog-api-key", &cfg.key).map_err(|f| f.hide(&cfg.key).explain())?;
             Ok(gemini_models(&v))
         }
         Provider::Local => {
-            let v = get(&format!("{}/models", cfg.base()), "authorization", &bearer(&cfg.key)).map_err(|f| f.message)?;
+            let v = get(&format!("{}/models", cfg.base()), "authorization", &bearer(&cfg.key)).map_err(|f| f.hide(&cfg.key).explain())?;
             let ids: Vec<&str> = items(&v["data"]).filter_map(|m| m["id"].as_str()).filter(|m| !m.contains("embed")).collect();
             let sees = local_vision(cfg, &ids);
             Ok(ids.iter().map(|&id| Model { id: id.into(), vision: sees.get(id).copied() }).collect())
@@ -97,7 +99,7 @@ fn items(v: &Value) -> impl Iterator<Item = &Value> {
 fn claude_models(client: &anthropic::Client) -> Result<Vec<Model>, String> {
     // 預設一頁只有 20 筆，1000 是上限
     let params = anthropic::types::models::ModelListParams::new().limit(1000);
-    let page = runtime()?.block_on(async { client.models().list(params).await }).map_err(|e| e.to_string())?;
+    let page = runtime()?.block_on(async { client.models().list(params).await }).map_err(|e| claude_failure(&e).explain())?;
     let sees = |m: &anthropic::types::models::ModelInfo| m.capabilities.as_ref().is_none_or(|c| c.image_input.supported);
     Ok(page.data.into_iter().map(|m| Model { vision: Some(sees(&m)), id: m.id }).collect())
 }
@@ -163,12 +165,46 @@ fn local_vision(cfg: &AiConfig, ids: &[&str]) -> HashMap<String, bool> {
 struct Failure {
     /// 連線失敗或回覆不完整時為 `None`。
     status: Option<u16>,
+    /// 連線中斷或逾時。
+    offline: bool,
+    /// 供應商要求至少等多久再試。
+    retry_after: Option<Duration>,
     message: String,
 }
 
 impl From<String> for Failure {
     fn from(message: String) -> Self {
-        Self { status: None, message }
+        Self { status: None, offline: false, retry_after: None, message }
+    }
+}
+
+impl Failure {
+    /// 暫時的問題，等一下再試可能就好了。529 是 Claude 的過載狀態。
+    fn temporary(&self) -> bool {
+        self.offline || matches!(self.status, Some(429 | 500 | 502 | 503 | 504 | 529))
+    }
+
+    /// 有些伺服器會在錯誤訊息裡重複收到的 key。
+    fn hide(mut self, key: &str) -> Self {
+        if !key.trim().is_empty() {
+            self.message = self.message.replace(key.trim(), "***");
+        }
+        self
+    }
+
+    /// 給使用者看的原因與建議，後面保留原始訊息。
+    fn explain(&self) -> String {
+        let hint = match self.status {
+            Some(429) => "用量可能已達上限，請稍後再試，或查看供應商的用量限制",
+            Some(500..=599) => "AI 供應商暫時忙線，不是設定的問題，請稍後再試或換一個模型",
+            Some(401 | 403) => "API key 無效或沒有權限，請檢查 API key",
+            // Gemini 的 key 有誤時回覆 400
+            Some(400) if self.message.to_lowercase().contains("api key") => "API key 無效或沒有權限，請檢查 API key",
+            Some(404) => "找不到這個模型，請檢查模型名稱；使用本地 AI 時也請檢查網址",
+            _ if self.offline => "連不上 AI，或太久沒有回覆，請檢查網路；使用本地 AI 時請確認它已啟動、網址正確",
+            _ => return self.message.clone(),
+        };
+        format!("{hint}。（{}）", self.message)
     }
 }
 
@@ -197,17 +233,18 @@ impl Client {
         }
     }
 
-    fn send(&mut self, a: &Ask) -> Result<String, Failure> {
+    /// 問一次。`limit` 是最多等多久，由 [`retry`] 指定；沒有指定時，Claude 的 SDK 會自己很快地重試兩次。
+    fn send(&self, a: &Ask, limit: Option<Duration>) -> Result<String, Failure> {
         match self {
-            Self::Claude(c) => c.send(a),
-            Self::Http(c) => send_http(c, a),
+            Self::Claude(c) => c.send(a, limit),
+            Self::Http(c) => send_http(c, a, limit.unwrap_or(TIMEOUT)).map_err(|f| f.hide(&c.key)),
         }
     }
 }
 
 impl Ai for Client {
     fn ask(&mut self, a: &Ask) -> Result<String, String> {
-        self.send(a).map_err(|f| f.message)
+        self.send(a, None).map_err(|f| f.explain())
     }
 }
 
@@ -215,37 +252,50 @@ fn bearer(key: &str) -> String {
     format!("Bearer {}", if key.trim().is_empty() { "none" } else { key.trim() })
 }
 
-fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder().timeout_global(Some(TIMEOUT)).http_status_as_error(false).build().into()
+fn agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder().timeout_global(Some(timeout)).http_status_as_error(false).build().into()
+}
+
+fn http_failure(what: &str, e: ureq::Error) -> Failure {
+    use ureq::Error::*;
+    let offline = match &e {
+        // 憑證或格式有誤，再試也一樣
+        Io(e) => !matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::InvalidInput),
+        Timeout(_) | HostNotFound | ConnectionFailed | BodyStalled | Protocol(_) => true,
+        _ => false,
+    };
+    Failure { offline, ..format!("{what}：{e}").into() }
 }
 
 fn read(res: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<Value, Failure> {
-    let mut res = res.map_err(|e| format!("無法連線到 AI：{e}"))?;
+    let mut res = res.map_err(|e| http_failure("無法連線到 AI", e))?;
     let status = res.status();
-    let text = res.body_mut().read_to_string().map_err(|e| format!("無法讀取 AI 的回覆：{e}"))?;
+    let retry_after = res.headers().get("retry-after").and_then(|v| v.to_str().ok()?.trim().parse().ok()).map(Duration::from_secs);
+    let text = res.body_mut().read_to_string().map_err(|e| http_failure("無法讀取 AI 的回覆", e))?;
     if !status.is_success() {
         let v: Value = serde_json::from_str(&text).unwrap_or_default();
         let detail = v["error"]["message"].as_str().or(v["error"].as_str()).unwrap_or(&text);
         let message = format!("AI 回覆錯誤 {}：{}", status.as_u16(), detail.chars().take(300).collect::<String>());
-        return Err(Failure { status: Some(status.as_u16()), message });
+        return Err(Failure { status: Some(status.as_u16()), retry_after, ..message.into() });
     }
     Ok(serde_json::from_str(&text).map_err(|e| format!("AI 的回覆格式不正確：{e}"))?)
 }
 
 fn get(url: &str, header: &str, value: &str) -> Result<Value, Failure> {
-    read(agent().get(url).header(header, value.trim()).call())
+    read(agent(TIMEOUT).get(url).header(header, value.trim()).call())
 }
 
 // ---- Gemini 與 OpenAI 相容端點 ----
 
-fn send_http(c: &AiConfig, a: &Ask) -> Result<String, Failure> {
+fn send_http(c: &AiConfig, a: &Ask, timeout: Duration) -> Result<String, Failure> {
+    let agent = agent(timeout);
     Ok(if c.provider == Provider::Gemini {
         let url = format!("{GEMINI}/models/{}:generateContent", c.model.trim());
-        gemini_text(&read(agent().post(&url).header("x-goog-api-key", c.key.trim()).send_json(gemini_body(a)))?)?
+        gemini_text(&read(agent.post(&url).header("x-goog-api-key", c.key.trim()).send_json(gemini_body(a)))?)?
     } else {
         let url = format!("{}/chat/completions", c.base());
         let body = local_body(a, c.model.trim());
-        local_text(&read(agent().post(&url).header("authorization", bearer(&c.key)).send_json(body))?)?
+        local_text(&read(agent.post(&url).header("authorization", bearer(&c.key)).send_json(body))?)?
     })
 }
 
@@ -316,6 +366,17 @@ fn claude_client(cfg: &AiConfig) -> Result<anthropic::Client, String> {
     anthropic::Client::builder().api_key(cfg.key.trim()).timeout(TIMEOUT).build().map_err(|e| e.to_string())
 }
 
+fn claude_failure(e: &anthropic::CallError) -> Failure {
+    use anthropic::CallError::*;
+    let retry_after = if let Api(e) = e { e.retry_after() } else { None };
+    Failure {
+        status: e.status().map(|s| s.as_u16()),
+        offline: matches!(e, Timeout(_) | Connection(_)),
+        retry_after,
+        message: format!("Claude 回覆錯誤：{e}"),
+    }
+}
+
 struct Claude {
     client: anthropic::Client,
     model: String,
@@ -327,7 +388,7 @@ impl Claude {
         Ok(Self { client, model: model.trim().into(), rt: runtime()? })
     }
 
-    fn send(&mut self, a: &Ask) -> Result<String, Failure> {
+    fn send(&self, a: &Ask, limit: Option<Duration>) -> Result<String, Failure> {
         let mut content = vec![];
         if let Some(img) = a.image {
             content.push(BetaImageBlockParam::from_bytes(img, BetaBase64ImageSourceMediaType::Jpeg).into());
@@ -340,13 +401,12 @@ impl Claude {
         if ["claude-opus-5", "claude-sonnet-5-", "claude-fable-5-"].iter().any(|m| self.model.starts_with(m)) {
             params = params.add_beta("server-side-fallback-2026-07-01").fallbacks(BetaFallbacksParam::Default);
         }
-        let reply = self
-            .rt
-            .block_on(async { self.client.beta().messages().create(params).await })
-            .map_err(|e| Failure {
-                status: e.status().map(|s| s.as_u16()),
-                message: format!("Claude 回覆錯誤：{e}"),
-            })?;
+        let mut call = self.client.beta().messages().create(params);
+        if let Some(t) = limit {
+            // 由 `retry` 重試，不和 SDK 的重試疊加
+            call = call.timeout(t).max_retries(0);
+        }
+        let reply = self.rt.block_on(async { call.await }).map_err(|e| claude_failure(&e))?;
         match reply.stop_reason {
             Some(BetaStopReason::EndTurn) => Ok(reply.text()),
             r => Err(format!("AI 沒有完整回覆（{r:?}）").into()),
@@ -369,6 +429,7 @@ mod fake {
     }
 
     impl Server {
+        /// 狀態碼 0 代表直接斷線；內容的 `retry_after` 會放到標頭。
         pub fn start(reply: impl Fn(&str, &Value) -> (u16, Value) + Send + 'static) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -393,8 +454,12 @@ mod fake {
                     reader.read_exact(&mut body).unwrap();
                     seen.lock().unwrap().push(path.to_string());
                     let (status, v) = reply(path, &serde_json::from_slice(&body).unwrap_or_default());
+                    if status == 0 {
+                        continue;
+                    }
+                    let after = v["retry_after"].as_u64().map_or(String::new(), |s| format!("retry-after: {s}\r\n"));
                     let v = v.to_string();
-                    let _ = write!(stream, "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{v}", v.len());
+                    let _ = write!(stream, "HTTP/1.1 {status} X\r\n{after}content-length: {}\r\nconnection: close\r\n\r\n{v}", v.len());
                 }
             });
             Self { url, paths }
@@ -442,6 +507,32 @@ mod tests {
     fn key_is_never_serialized() {
         let c = AiConfig { provider: Provider::Claude, model: "m".into(), base_url: String::new(), key: "secret".into() };
         assert!(!serde_json::to_string(&c).unwrap().contains("secret"));
+    }
+
+    #[test]
+    fn errors_say_what_to_do_and_never_show_the_key() {
+        let explain = |status: u16, message: &'static str| {
+            let s = fake::Server::start(move |_, _| (status, json!({ "error": { "message": message } })));
+            let cfg = AiConfig { key: "sk-secret".into(), ..s.config("m") };
+            let listed = list_models(&cfg).unwrap_err();
+            let asked = connect(cfg).unwrap().ask(&ask()).unwrap_err();
+            assert_eq!(listed, asked);
+            assert!(!asked.contains("sk-secret"), "{asked}");
+            asked
+        };
+        for (status, message, hint) in [
+            (503, "high demand", "不是設定的問題"),
+            (529, "overloaded", "不是設定的問題"),
+            (429, "quota", "用量可能已達上限"),
+            (401, "bad key", "請檢查 API key"),
+            (400, "API key not valid", "請檢查 API key"),
+            (404, "no model", "請檢查模型名稱"),
+        ] {
+            let e = explain(status, message);
+            assert!(e.contains(hint) && e.contains(message) && e.contains(&status.to_string()), "{e}");
+        }
+        assert_eq!(explain(400, "wrong key sk-secret"), "AI 回覆錯誤 400：wrong key ***");
+        assert!(explain(0, "").contains("請檢查網路"));
     }
 
     #[test]

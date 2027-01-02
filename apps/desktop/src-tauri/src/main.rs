@@ -215,9 +215,10 @@ fn start(
         log.write(dev.describe());
         let dev = Logged::new(dev, log.clone());
         // 只有注意事項需要 AI；在任何點擊之前確認它能看圖
-        let say = |m: String| {
-            log.write(&m);
-            drop(app.emit("log", m));
+        let (ui, journal) = (app.clone(), log.clone());
+        let say = move |m: String| {
+            journal.write(&m);
+            drop(ui.emit("log", m));
         };
         let ai = match aifgo_ai::ready(profile.as_ref(), || ai.map(with_key).transpose(), &cancel, say) {
             Ok(ai) => ai,

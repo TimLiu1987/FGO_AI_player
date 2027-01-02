@@ -3,8 +3,7 @@
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, RecvTimeoutError};
-use std::time::Duration;
+use std::sync::Arc;
 
 use aifgo_core::ai::{Ai, Ask};
 use aifgo_core::runner::StopReason;
@@ -13,6 +12,7 @@ use image::{codecs::jpeg::JpegEncoder, Rgb, RgbImage};
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::retry::{Patient, Retry};
 use crate::{AiConfig, Client, Failure};
 
 const COLORS: [(&str, [u8; 3]); 7] = [
@@ -34,9 +34,10 @@ pub enum Vision {
     Failed(String),
 }
 
+/// 只試一次，不讓介面等太久；出發前會再測一次。
 pub fn test_vision(cfg: AiConfig) -> Vision {
     match Client::new(cfg) {
-        Ok(mut c) => look(&mut c),
+        Ok(c) => look(c.model(), |a| c.send(a, None)),
         Err(e) => Vision::Failed(e),
     }
 }
@@ -49,7 +50,7 @@ fn pick() -> (usize, usize) {
     (left, (left + 1 + r / n % (n - 1)) % n)
 }
 
-fn look(client: &mut Client) -> Vision {
+fn look(model: &str, send: impl FnOnce(&Ask) -> Result<String, Failure>) -> Vision {
     let (left, right) = pick();
     let img = RgbImage::from_fn(256, 128, |x, _| Rgb(COLORS[if x < 128 { left } else { right }].1));
     let mut jpeg = vec![];
@@ -58,7 +59,7 @@ fn look(client: &mut Client) -> Vision {
     }
     let names: Vec<&str> = COLORS.iter().map(|c| c.0).chain(["none"]).collect();
     let color = json!({ "type": "string", "enum": names });
-    let reply = client.send(&Ask {
+    let reply = send(&Ask {
         system: "你會看到一張測試圖片，只回答看到的顏色。",
         text: "圖片的左半邊和右半邊各是什麼顏色？看不到圖片時，兩邊都回答 none。",
         image: Some(&jpeg),
@@ -71,8 +72,8 @@ fn look(client: &mut Client) -> Vision {
     });
     let text = match reply {
         Ok(t) => t,
-        Err(f) if refuses_image(&f, client.model()) => return Vision::No(f.message),
-        Err(f) => return Vision::Failed(f.message),
+        Err(f) if refuses_image(&f, model) => return Vision::No(f.message),
+        Err(f) => return Vision::Failed(f.explain()),
     };
     let v: Value = serde_json::from_str(&text).unwrap_or_default();
     match (v["left"].as_str(), v["right"].as_str()) {
@@ -103,11 +104,22 @@ impl From<String> for NotReady {
 }
 
 /// 出發前的檢查：打法有注意事項時，確認 AI 真的能看圖，再回傳連線。沒有注意事項時完全不碰 AI 與 key。
+/// 回傳的連線在忙線時會自動重試並寫到 `log`，等待時也會隨 `cancel` 停下。
 pub fn ready(
     profile: Option<&Profile>,
     cfg: impl FnOnce() -> Result<Option<AiConfig>, String>,
-    cancel: &AtomicBool,
-    log: impl FnOnce(String),
+    cancel: &Arc<AtomicBool>,
+    log: impl FnMut(String) + Send + 'static,
+) -> Result<Option<Box<dyn Ai>>, NotReady> {
+    ready_with(profile, cfg, cancel, log, Retry::default())
+}
+
+fn ready_with(
+    profile: Option<&Profile>,
+    cfg: impl FnOnce() -> Result<Option<AiConfig>, String>,
+    cancel: &Arc<AtomicBool>,
+    mut log: impl FnMut(String) + Send + 'static,
+    retry: Retry,
 ) -> Result<Option<Box<dyn Ai>>, NotReady> {
     // 還沒確認說明的打法本來就不能刷，由刷關流程說明原因
     if !profile.is_some_and(|p| !p.watch.is_empty() && !p.needs_review()) {
@@ -115,44 +127,42 @@ pub fn ready(
     }
     let stop = |why: String| format!("沒有出發：這個打法有注意事項，{why}");
     let cfg = cfg().map_err(&stop)?.ok_or_else(|| stop("請先在「AI 設定」選擇供應商和能看圖的模型".into()))?;
-    let mut client = Client::new(cfg).map_err(&stop)?;
+    let client = Client::new(cfg).map_err(&stop)?;
     let model = client.model().to_string();
     log(format!("正在確認「{model}」能不能看圖…"));
 
-    // 另開執行緒，等待回覆時也能停止
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        let vision = look(&mut client);
-        let _ = tx.send((client, vision));
-    });
-    let (client, vision) = loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(StopReason::Cancelled.message().into());
-        }
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(done) => break done,
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return Err(stop("但看圖測試發生程式內部錯誤".into()).into()),
-        }
-    };
+    let mut ai = Patient::new(client, cancel.clone(), log, retry);
+    let vision = look(&model, |a| ai.send(a, retry.before));
+    if cancel.load(Ordering::Relaxed) {
+        return Err(StopReason::Cancelled.message().into());
+    }
     match vision {
-        Vision::Yes => Ok(Some(Box::new(client))),
+        Vision::Yes => Ok(Some(Box::new(ai))),
         Vision::No(e) => Err(NotReady {
             message: stop(format!("但「{model}」不能看圖。請改選可以看圖的模型，或刪除大綱裡的注意事項。（{e}）")),
             no_vision: Some(e),
         }),
         Vision::Failed(e) => {
-            Err(stop(format!("但無法確認「{model}」能不能看圖。請檢查網路、API key、模型名稱與用量，再試一次。（{e}）")).into())
+            Err(stop(format!("但無法確認「{model}」能不能看圖。{e}")).into())
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
     use base64::{engine::general_purpose::STANDARD, Engine};
+
+    use aifgo_core::lesson::{advise, Advice, When};
+    use aifgo_core::script::Turn;
 
     use super::*;
     use crate::fake::Server;
+
+    const QUICK: Retry =
+        Retry { first: Duration::from_millis(5), before: Duration::from_millis(100), battle: Duration::from_millis(200) };
 
     fn chat(content: Value) -> (u16, Value) {
         (200, json!({ "choices": [{ "finish_reason": "stop", "message": { "content": content.to_string() } }] }))
@@ -217,7 +227,8 @@ mod tests {
         let test = |status: u16, message: &str| {
             let api = anthropic::transport::mock::MockHttpClient::new();
             api.push_json(status, json!({ "type": "error", "error": { "type": "invalid_request_error", "message": message } }));
-            look(&mut Client::Claude(crate::Claude::new(api.client(), "claude-x".into()).unwrap()))
+            let c = Client::Claude(crate::Claude::new(api.client(), "claude-x".into()).unwrap());
+            look(c.model(), |a| c.send(a, None))
         };
         assert!(matches!(test(400, "claude-x does not support image input"), Vision::No(_)));
         assert!(matches!(test(401, "invalid x-api-key"), Vision::Failed(_)));
@@ -231,7 +242,7 @@ mod tests {
 
     #[test]
     fn no_notes_means_no_ai() {
-        let go = AtomicBool::new(false);
+        let go = Arc::new(AtomicBool::new(false));
         let never = || panic!("不應讀取 AI 設定");
         assert!(ready(None, never, &go, |_| panic!()).unwrap().is_none());
         assert!(ready(Some(&profile(false)), never, &go, |_| panic!()).unwrap().is_none());
@@ -239,9 +250,9 @@ mod tests {
 
     #[test]
     fn notes_require_a_model_that_sees() {
-        let go = AtomicBool::new(false);
+        let go = Arc::new(AtomicBool::new(false));
         let p = profile(true);
-        let run = |s: &Server| ready(Some(&p), || Ok(Some(s.config("my-model"))), &go, |_| {}).map(|ai| ai.is_some());
+        let run = |s: &Server| ready_with(Some(&p), || Ok(Some(s.config("my-model"))), &go, |_| {}, QUICK).map(|ai| ai.is_some());
         assert_eq!(run(&Server::start(sees)), Ok(true));
         let blind = run(&Server::start(|_, _| (400, json!({ "error": "no image support" })))).unwrap_err();
         assert!(blind.message.contains("請改選可以看圖的模型") && blind.no_vision.unwrap().contains("no image support"));
@@ -256,7 +267,7 @@ mod tests {
             std::thread::sleep(Duration::from_secs(5));
             (500, json!({}))
         });
-        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
         let c = cancel.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
@@ -265,5 +276,43 @@ mod tests {
         let start = std::time::Instant::now();
         assert!(ready(Some(&profile(true)), || Ok(Some(slow.config("m"))), &cancel, |_| {}).is_err());
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_busy_model_is_retried_before_departure_and_in_battle() {
+        // 看圖測試與戰鬥中的詢問，各忙線兩次
+        let asked = Mutex::new(0);
+        let server = Server::start(move |path, body| {
+            let mut n = asked.lock().unwrap();
+            *n += 1;
+            match *n {
+                3 => sees(path, body),
+                6 => chat(json!({ "reason": "寶具滿了", "decision": "follow", "turn": "" })),
+                _ => (503, json!({ "error": { "message": "high demand" } })),
+            }
+        });
+        let logs = Arc::new(Mutex::new(vec![]));
+        let sink = logs.clone();
+        let p = profile(true);
+        let say = move |m| sink.lock().unwrap().push(m);
+        let go = Arc::new(AtomicBool::new(false));
+        let roomy = Retry { before: Duration::from_secs(20), battle: Duration::from_secs(20), ..QUICK };
+        let mut ai = ready_with(Some(&p), || Ok(Some(server.config("m"))), &go, say, roomy).map_err(|e| e.message).unwrap().unwrap();
+        assert_eq!(server.paths().len(), 3);
+        let (advice, _) = advise(ai.as_mut(), b"jpg", &[&p.watch[0]], &Turn::default(), When::BeforeSkills).unwrap();
+        assert!(matches!(advice, Advice::Follow));
+        assert_eq!(server.paths().len(), 6);
+        let logs = logs.lock().unwrap();
+        let busy = |n| format!("AI 忙線（503），1 秒後重試（第 {n} 次）");
+        assert_eq!(logs[1..], [busy(1), busy(2), busy(1), busy(2)]);
+    }
+
+    #[test]
+    fn a_model_that_stays_busy_stops_the_departure() {
+        let server = Server::start(|_, _| (503, json!({ "error": { "message": "high demand" } })));
+        let go = Arc::new(AtomicBool::new(false));
+        let e = ready_with(Some(&profile(true)), || Ok(Some(server.config("m"))), &go, |_| {}, QUICK).err().unwrap();
+        assert!(e.message.contains("不是設定的問題") && e.message.contains("high demand") && e.no_vision.is_none(), "{}", e.message);
+        assert!(server.paths().len() > 1);
     }
 }

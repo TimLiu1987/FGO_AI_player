@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "aifgo-ai"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aifgo-core",
  "anthropic",
@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "aifgo-cli"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aifgo-ai",
  "aifgo-core",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "aifgo-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "aifgo-desktop"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aifgo-ai",
  "aifgo-core",
